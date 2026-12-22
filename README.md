@@ -7,6 +7,8 @@ Watch your Plex library in a virtual cinema. There are two versions with the sam
 
 This is an unofficial app and isn't connected with Plex.
 
+Marquee VR is free software under the [AGPL-3.0](LICENSE): if you run a changed Marquee VR for other people (a room server, say), offer them its source too.
+
 ## What it does
 
 - Sign in with a code at plex.tv/link, then browse, search, resume and mark as watched.
