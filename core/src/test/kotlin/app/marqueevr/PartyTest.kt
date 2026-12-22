@@ -1,0 +1,375 @@
+package app.marqueevr
+
+import app.marqueevr.cinema.CinemaLayout
+import app.marqueevr.cinema.V3
+import app.marqueevr.party.Adpcm
+import app.marqueevr.party.Relay
+import app.marqueevr.party.RoomAddress
+import app.marqueevr.party.RoomConnection
+import app.marqueevr.party.Together
+import app.marqueevr.party.Voice
+import app.marqueevr.party.VoiceMixer
+import app.marqueevr.party.Wire
+import java.net.URL
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.sin
+import okhttp3.OkHttpClient
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PartyTest {
+  private val client = OkHttpClient()
+  private val relay = Relay(0, "ABC234", "secret")
+  private val url = "ws://127.0.0.1:${relay.port}/marquee"
+  private val opened = ArrayList<RoomConnection>()
+
+  private fun <T> need(value: T?): T {
+    assertNotNull(value)
+    return value!!
+  }
+
+  @After fun close() {
+    opened.forEach { it.close() }
+    relay.close()
+  }
+
+  private class Member(val inbox: LinkedBlockingQueue<ByteArray>, val closed: LinkedBlockingQueue<String>) {
+    lateinit var connection: RoomConnection
+
+    /** The next message of [type], skipping others. */
+    fun next(type: Int, seconds: Long = 5): ByteArray? {
+      val until = System.currentTimeMillis() + seconds * 1000
+      while (true) {
+        val left = until - System.currentTimeMillis()
+        if (left <= 0) return null
+        val message = inbox.poll(left, TimeUnit.MILLISECONDS) ?: return null
+        if (message[0].toInt() == type) return message
+      }
+    }
+  }
+
+  /** A friend's app checking in from outside the room. */
+  private fun look(name: String, url: String, plexToken: String): Member {
+    val member = Member(LinkedBlockingQueue(), LinkedBlockingQueue())
+    val hello = Wire.write(Wire.LOOK) {
+      writeInt(Wire.VERSION)
+      writeUTF(name)
+    }
+    member.connection =
+        RoomConnection(
+            client, url, hello,
+            {
+              member.inbox.add(it)
+              if (it[0].toInt() == Wire.NEED_PLEX) member.connection.send(Wire.write(Wire.PLEX) { writeUTF(plexToken) })
+            },
+            { member.closed.add(it ?: "closed") },
+            pingMs = 15_000,
+        )
+    opened += member.connection
+    return member
+  }
+
+  private fun join(
+      name: String,
+      code: String = "ABC234",
+      key: String = "",
+      url: String = this.url,
+      plexToken: String? = null,
+  ): Member {
+    val member = Member(LinkedBlockingQueue(), LinkedBlockingQueue())
+    val hello = Wire.write(Wire.HELLO) {
+      writeInt(Wire.VERSION)
+      writeUTF(code)
+      writeUTF(key)
+      writeUTF(name)
+    }
+    member.connection =
+        RoomConnection(
+            client, url, hello,
+            {
+              member.inbox.add(it)
+              // What a guest's app does when asked: answer with its token for that server.
+              if (it[0].toInt() == Wire.NEED_PLEX && plexToken != null) {
+                member.connection.send(Wire.write(Wire.PLEX) { writeUTF(plexToken) })
+              }
+            },
+            { member.closed.add(it ?: "closed") },
+        )
+    opened += member.connection
+    return member
+  }
+
+  @Test
+  fun guestsGetInWithTheCodeAndHearEachOther() {
+    val host = join("Host", code = "", key = "secret")
+    val welcome = need(host.next(Wire.WELCOME)).let { Wire.read(it) }
+    val hostId = welcome.readUnsignedByte()
+    welcome.readUnsignedByte()
+    assertEquals(hostId, welcome.readUnsignedByte())
+
+    val guest = join("Guest", code = "abc234 ")
+    need(guest.next(Wire.WELCOME))
+    val joined = Wire.read(need(host.next(Wire.JOINED)))
+    val guestId = joined.readUnsignedByte()
+    assertEquals("Guest", joined.readUTF())
+
+    // A pose from the guest reaches the host, with who sent it.
+    guest.connection.send(Wire.write(Wire.POSE) { writeInt(42) })
+    val pose = Wire.read(need(host.next(Wire.POSE)))
+    assertEquals(guestId, pose.readUnsignedByte())
+    assertEquals(42, pose.readInt())
+
+    // Leaving is noticed.
+    guest.connection.close()
+    assertEquals(guestId, Wire.read(need(host.next(Wire.LEFT))).readUnsignedByte())
+  }
+
+  @Test
+  fun onlyPeopleOnTheHostsPlexServerGetIn() {
+    val checked = Relay(0, "ABC234", "secret", machine = "server-1", verify = { Relay.Verdict(it == "shared-with-you", if (it == "shared-with-you") "Alex" else null) })
+    try {
+      val url = "ws://127.0.0.1:${checked.port}/marquee"
+      // The host needs no proof.
+      val host = join("Host", code = "", key = "secret", url = url)
+      need(host.next(Wire.WELCOME))
+      val friend = join("Friend", url = url, plexToken = "shared-with-you")
+      assertEquals("server-1", Wire.read(need(friend.next(Wire.NEED_PLEX))).readUTF())
+      need(friend.next(Wire.WELCOME))
+      val outsider = join("Outsider", url = url, plexToken = "someone-elses")
+      assertEquals(Relay.NOT_ON_SERVER, Wire.read(need(outsider.next(Wire.REJECT))).readUTF())
+      assertEquals(2, checked.memberCount)
+    } finally {
+      checked.close()
+    }
+  }
+
+  @Test
+  fun aRoomCanListenOnOneAdapterOnly() {
+    val one = Relay(0, "ABC234", "secret", bindAddress = "127.0.0.1")
+    try {
+      val host = join("Host", code = "", key = "secret", url = "ws://127.0.0.1:${one.port}/marquee")
+      need(host.next(Wire.WELCOME))
+      // Every adapter found has an address on a home network.
+      RoomAddress.adapters().forEach { assertTrue(it.address.isNotEmpty() && it.name.isNotEmpty()) }
+    } finally {
+      one.close()
+    }
+  }
+
+  @Test
+  fun aPcPassesFriendsOnToTheDeviceThatSaysItIsHosting() {
+    val forwarder = app.marqueevr.party.RoomForwarder(0, { "server-1" })
+    // Before anyone hosts, friends are told so.
+    val early = join("Early", url = "ws://127.0.0.1:${forwarder.listening}/marquee")
+    assertEquals(
+        app.marqueevr.party.RoomForwarder.NOBODY_HOSTING, Wire.read(need(early.next(Wire.REJECT))).readUTF())
+    val stranger = app.marqueevr.party.Announcer(relay.port, "someone-elses-server")
+    val announcer = app.marqueevr.party.Announcer(relay.port, "server-1")
+    try {
+      val until = System.currentTimeMillis() + 6_000
+      while (forwarder.passingTo == null && System.currentTimeMillis() < until) Thread.sleep(100)
+      assertTrue(need(forwarder.passingTo).endsWith(":${relay.port}"))
+      val friend = join("Friend", url = "ws://127.0.0.1:${forwarder.listening}/marquee")
+      need(friend.next(Wire.WELCOME))
+      assertEquals(1, relay.memberCount)
+      // Once the room closes, friends aren't sent anywhere.
+      announcer.close()
+      Thread.sleep(500)
+      assertNull(forwarder.passingTo)
+    } finally {
+      stranger.close()
+      announcer.close()
+      forwarder.close()
+    }
+  }
+
+  @Test
+  fun anAnnouncementSaysWhereAndWhose() {
+    val heard = need(app.marqueevr.party.RoomAnnounce.decode(app.marqueevr.party.RoomAnnounce.encode(8790, "server-1", true)))
+    assertEquals(8790, heard.port)
+    assertEquals("server-1", heard.machine)
+    assertTrue(heard.hosting)
+    assertNull(app.marqueevr.party.RoomAnnounce.decode(ByteArray(12)))
+  }
+
+  @Test
+  fun friendsCheckingInSeeTheRoomAndHearInvitations() {
+    val people = mapOf("alex-token" to "Alex", "sam-token" to "Sam")
+    val house = Relay(0, "ABC234", "secret", machine = "server-1", verify = { Relay.Verdict(it in people, people[it]) })
+    try {
+      val url = "ws://127.0.0.1:${house.port}/marquee"
+      val host = join("Host", code = "", key = "secret", url = url)
+      need(host.next(Wire.WELCOME))
+      host.connection.send(Wire.write(Wire.WATCH) {
+        writeUTF("server-1"); writeUTF("Server"); writeUTF("42"); writeUTF("Iron Man 3")
+        writeLong(0); writeLong(0); writeBoolean(true)
+      })
+      // Alex's app says it's someone else: the room goes by what Plex says.
+      val alex = look("Pretender", url, "alex-token")
+      val sam = look("Sam", url, "sam-token")
+      val stranger = look("Stranger", url, "nobodys-token")
+      assertEquals(Relay.NOT_ON_SERVER, Wire.read(need(stranger.next(Wire.REJECT))).readUTF())
+
+      fun room(member: Member, invited: Boolean): List<Any> {
+        while (true) {
+          val room = Wire.read(need(member.next(Wire.ROOM))).run {
+            listOf(readUTF(), readUTF(), readUnsignedByte(), readUTF(), readBoolean())
+          }
+          if (room[4] == invited && room[1] == "Iron Man 3") return room
+        }
+      }
+      assertEquals(listOf("Host", "Iron Man 3", 1, "ABC234", false), room(alex, false))
+      room(sam, false)
+
+      host.connection.send(Wire.write(Wire.INVITE) { writeByte(1); writeUTF("Alex") })
+      assertEquals(listOf("Host", "Iron Man 3", 1, "ABC234", true), room(alex, true))
+      assertNull(sam.next(Wire.ROOM, seconds = 1)?.let { Wire.read(it).run { readUTF(); readUTF(); readUnsignedByte(); readUTF(); readBoolean() } }?.takeIf { it })
+
+      // Joining with the code, Alex appears under the name Plex gives, whatever the app says.
+      val joining = join("Pretender", url = url, plexToken = "alex-token")
+      need(joining.next(Wire.WELCOME))
+      val joined = Wire.read(need(host.next(Wire.JOINED)))
+      joined.readUnsignedByte()
+      assertEquals("Alex", joined.readUTF())
+    } finally {
+      house.close()
+    }
+  }
+
+  @Test
+  fun plexsShareListIsRead() {
+    val xml = """<?xml version="1.0" encoding="UTF-8"?>
+      <MediaContainer friendlyName="myPlex" identifier="com.plexapp.plugins.myplex">
+        <SharedServer id="1" username="Alex &amp; Co" email="a@example.com" userID="7" accessToken="tok1" name="Server" owned="0"/>
+        <SharedServer id="2" username="" email="sam@example.com" userID="8" accessToken="tok2" name="Server">
+          <Section key="1" title="Films" shared="1"/>
+        </SharedServer>
+      </MediaContainer>"""
+    val users = app.marqueevr.plex.SharedUser.parse(xml)
+    assertEquals(listOf("Alex & Co" to "tok1", "sam@example.com" to "tok2"), users.map { it.name to it.token })
+  }
+
+  @Test
+  fun theWrongCodeIsTurnedAway() {
+    val stranger = join("Stranger", code = "NOPE99")
+    val reject = need(stranger.next(Wire.REJECT))
+    assertEquals("That room code isn't right.", Wire.read(reject).readUTF())
+    need(stranger.closed.poll(5, TimeUnit.SECONDS))
+    assertEquals(0, relay.memberCount)
+  }
+
+  @Test
+  fun guessingCodesLocksStrangersOutButNotTheHost() {
+    repeat(20) { i ->
+      val stranger = join("Stranger", code = "NOPE%02d".format(i))
+      need(stranger.next(Wire.REJECT))
+    }
+    // Even the right code waits now, so nobody can guess their way through.
+    val friend = join("Friend")
+    assertEquals(
+        "Too many wrong codes were tried. Wait a minute and try again.",
+        Wire.read(need(friend.next(Wire.REJECT))).readUTF())
+    val host = join("Host", code = "", key = "secret")
+    need(host.next(Wire.WELCOME))
+  }
+
+  @Test
+  fun someoneFloodingTheRoomIsLetGo() {
+    val host = join("Host", code = "", key = "secret")
+    need(host.next(Wire.WELCOME))
+    val pest = join("Pest")
+    need(pest.next(Wire.WELCOME))
+    repeat(1000) { pest.connection.send(Wire.write(Wire.PLACE) { writeByte(it and 0xFF) }) }
+    need(pest.closed.poll(5, TimeUnit.SECONDS))
+    assertEquals(1, relay.memberCount)
+  }
+
+  @Test
+  fun onlyTheHostSaysWhatIsPlayingAndLatecomersHearIt() {
+    val host = join("Host", code = "", key = "secret")
+    need(host.next(Wire.WELCOME))
+    val guest = join("Guest")
+    need(guest.next(Wire.WELCOME))
+    guest.connection.send(Wire.write(Wire.WATCH) { writeUTF("guest's film") })
+    assertNull(host.next(Wire.WATCH, seconds = 1))
+    host.connection.send(Wire.write(Wire.WATCH) { writeUTF("host's film") })
+    host.connection.send(Wire.write(Wire.PLACE) { writeByte(3) })
+    need(guest.next(Wire.WATCH))
+
+    val late = join("Late")
+    need(late.next(Wire.WELCOME))
+    need(late.next(Wire.PLACE))
+    val watch = Wire.read(need(late.next(Wire.WATCH)))
+    watch.readUnsignedByte()
+    assertEquals("host's film", watch.readUTF())
+  }
+
+  @Test
+  fun theRelaysClockIsKnown() {
+    val host = join("Host", code = "", key = "secret")
+    need(host.next(Wire.WELCOME))
+    Thread.sleep(1_500)
+    assertTrue(abs(host.connection.relayNow() - System.currentTimeMillis()) < 50)
+  }
+
+  @Test
+  fun aBrowserVisitGetsAPageNotAnError() {
+    val page = URL("http://127.0.0.1:${relay.port}/marquee").readText()
+    assertTrue(page.startsWith("Marquee VR room"))
+  }
+
+  @Test
+  fun addressesAreUnderstood() {
+    assertEquals("wss://marquee.example.com/marquee", RoomAddress.parse("marquee.example.com"))
+    assertEquals("wss://example.com/films", RoomAddress.parse("https://example.com/films/"))
+    assertEquals("ws://203.0.113.5:8790/marquee", RoomAddress.parse("203.0.113.5:8790"))
+    assertEquals("wss://example.com:8443/marquee", RoomAddress.parse("wss://example.com:8443"))
+    assertNull(RoomAddress.parse(""))
+    assertNull(RoomAddress.parse("two words"))
+  }
+
+  @Test
+  fun voiceSurvivesBeingSquashed() {
+    val pcm = ShortArray(Voice.FRAME) { (8000 * sin(it * 0.12) + 3000 * sin(it * 0.53)).toInt().toShort() }
+    val data = Adpcm.encode(pcm)
+    assertEquals(3 + Voice.FRAME / 2, data.size)
+    val back = Adpcm.decode(data, pcm.size)
+    var signal = 0.0
+    var noise = 0.0
+    for (i in pcm.indices) {
+      signal += pcm[i].toDouble() * pcm[i]
+      noise += (pcm[i] - back[i]).toDouble() * (pcm[i] - back[i])
+    }
+    assertTrue("signal to noise ${signal / noise}", signal / noise > 100)
+  }
+
+  @Test
+  fun voicesComeFromWhereTheyAre() {
+    val mixer = VoiceMixer()
+    mixer.listener = V3(0f, 1.2f, 0f)
+    mixer.places[1] = V3(2f, 1.2f, 0f) // To the right.
+    repeat(3) { mixer.add(1, ShortArray(Voice.FRAME) { 10_000 }) }
+    val out = ShortArray(Voice.FRAME * 2)
+    assertTrue(mixer.mix(out))
+    assertTrue("left ${out[0]} right ${out[1]}", out[1] > out[0] * 2)
+  }
+
+  @Test
+  fun headAnglesComeBackFromTheWayItLooks() {
+    for ((yaw, pitch, roll) in listOf(Triple(30f, 10f, 0f), Triple(-120f, -20f, 15f), Triple(0f, 0f, -25f))) {
+      val forward = CinemaLayout.turn(V3(0f, 0f, 1f), yaw, pitch)
+      val r = Math.toRadians(roll.toDouble())
+      val up = CinemaLayout.turn(V3(-sin(r).toFloat(), kotlin.math.cos(r).toFloat(), 0f), yaw, pitch)
+      val (y, p, o) = Together.angles(forward, up)
+      assertEquals(yaw, y, 0.1f)
+      assertEquals(pitch, p, 0.1f)
+      assertEquals(roll, o, 0.1f)
+    }
+  }
+}

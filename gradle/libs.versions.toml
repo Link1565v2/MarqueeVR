@@ -1,0 +1,52 @@
+[versions]
+spatial = "0.15.0"
+agp = "8.13.2"
+kotlin = "2.3.0"
+composeBom = "2024.09.03"
+media3 = "1.4.1"
+composeDesktop = "1.10.3"
+lwjgl = "3.4.3"
+
+[libraries]
+spatial-base = { group = "com.meta.spatial", name = "meta-spatial-sdk", version.ref = "spatial" }
+spatial-vr = { group = "com.meta.spatial", name = "meta-spatial-sdk-vr", version.ref = "spatial" }
+spatial-toolkit = { group = "com.meta.spatial", name = "meta-spatial-sdk-toolkit", version.ref = "spatial" }
+spatial-compose = { group = "com.meta.spatial", name = "meta-spatial-sdk-compose", version.ref = "spatial" }
+spatial-isdk = { group = "com.meta.spatial", name = "meta-spatial-sdk-isdk", version.ref = "spatial" }
+
+androidx-core = "androidx.core:core-ktx:1.13.1"
+androidx-activity-compose = "androidx.activity:activity-compose:1.9.2"
+androidx-lifecycle = "androidx.lifecycle:lifecycle-runtime-ktx:2.8.6"
+compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
+compose-ui = { group = "androidx.compose.ui", name = "ui" }
+compose-material3 = { group = "androidx.compose.material3", name = "material3" }
+compose-icons = { group = "androidx.compose.material", name = "material-icons-extended" }
+
+media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", version.ref = "media3" }
+media3-hls = { group = "androidx.media3", name = "media3-exoplayer-hls", version.ref = "media3" }
+media3-okhttp = { group = "androidx.media3", name = "media3-datasource-okhttp", version.ref = "media3" }
+media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
+
+okhttp = "com.squareup.okhttp3:okhttp:4.12.0"
+okhttp-mockwebserver = "com.squareup.okhttp3:mockwebserver:4.12.0"
+coil = "io.coil-kt:coil-compose:2.7.0"
+serialization-json = "org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3"
+coroutines = "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0"
+coroutines-core = "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0"
+coroutines-test = "org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0"
+compose-desktop-windows = { group = "org.jetbrains.compose.desktop", name = "desktop-jvm-windows-x64", version.ref = "composeDesktop" }
+compose-desktop-material3 = "org.jetbrains.compose.material3:material3:1.9.0"
+compose-desktop-icons = "org.jetbrains.compose.material:material-icons-extended:1.7.3"
+lwjgl-bom = { group = "org.lwjgl", name = "lwjgl-bom", version.ref = "lwjgl" }
+jna = "net.java.dev.jna:jna-platform:5.17.0"
+joml = "org.joml:joml:1.10.8"
+junit = "junit:junit:4.13.2"
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
+meta-spatial = { id = "com.meta.spatial.plugin", version.ref = "spatial" }
+compose-desktop = { id = "org.jetbrains.compose", version.ref = "composeDesktop" }

@@ -1,0 +1,12 @@
+.gradle/
+.idea/
+.kotlin/
+build/
+local.properties
+*.iml
+*.jks
+*.keystore
+
+# Over GitHub's 100 MB file limit. Fetch it with tools/get-libmpv.ps1.
+desktop/native/
+dist/
