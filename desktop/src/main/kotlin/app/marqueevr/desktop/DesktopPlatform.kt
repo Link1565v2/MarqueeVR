@@ -22,6 +22,9 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Properties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
@@ -41,7 +44,21 @@ class FileStore(folder: File) : Store {
         values.load(ByteArrayInputStream(Crypt32Util.cryptUnprotectData(file.readBytes())))
       } catch (e: RuntimeException) {
         System.err.println("Settings could not be read, so starting fresh: ${e.message}")
+        keepUnreadable()
+      } catch (e: IOException) {
+        // The file is there but couldn't be opened just now. It's left as it is; settings start
+        // fresh for this run.
+        System.err.println("Settings could not be read, so starting fresh: ${e.message}")
       }
+    }
+  }
+
+  /** Puts a file Windows won't decrypt aside as settings.dat.bad, rather than writing over it. */
+  private fun keepUnreadable() {
+    try {
+      Files.move(file.toPath(), File(file.path + ".bad").toPath(), StandardCopyOption.REPLACE_EXISTING)
+    } catch (e: IOException) {
+      System.err.println("The unreadable settings could not be kept: ${e.message}")
     }
   }
 
@@ -51,7 +68,20 @@ class FileStore(folder: File) : Store {
   override fun set(key: String, value: String?) {
     if (value == null) values.remove(key) else values.setProperty(key, value)
     val plain = ByteArrayOutputStream().also { values.store(it, null) }.toByteArray()
-    file.writeBytes(Crypt32Util.cryptProtectData(plain))
+    // Written beside the file and swapped in whole: a crash part way leaves the old settings, and
+    // the tray, reading the same file, never sees half of one.
+    val fresh = File(file.path + ".tmp")
+    fresh.writeBytes(Crypt32Util.cryptProtectData(plain))
+    try {
+      Files.move(fresh.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } catch (_: AtomicMoveNotSupportedException) {
+      Files.move(fresh.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    } catch (_: IOException) {
+      // Windows won't swap a file somebody has open (the tray, reading it this instant): written
+      // in place then, as good as it was before.
+      file.writeBytes(fresh.readBytes())
+      fresh.delete()
+    }
   }
 }
 

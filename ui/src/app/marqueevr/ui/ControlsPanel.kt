@@ -2,6 +2,7 @@ package app.marqueevr.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -20,6 +21,8 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Forward30
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -41,18 +44,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.marqueevr.AppModel
 import app.marqueevr.PlayingState
 import app.marqueevr.VolumeBoost
+import app.marqueevr.cinema.BarHide
 import app.marqueevr.cinema.CinemaLayout
 import app.marqueevr.cinema.CinemaSettings
 import app.marqueevr.cinema.Environment
+import app.marqueevr.cinema.PadAction
 import app.marqueevr.cinema.Projection
 import app.marqueevr.cinema.Seat
 import app.marqueevr.cinema.Stereo
 import app.marqueevr.playback.Quality
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
@@ -66,6 +73,11 @@ private enum class Sheet {
 /**
  * Playback bar with a settings sheet that opens above it. [environments] lists the ones this
  * headset supports. [onSheet] tells whether a settings sheet is open, which the joystick scrolls.
+ * [onFilled] tells how much of the panel's height, from the bottom, the bar and its sheet take up
+ * (0 to 1): the rest is see-through, and a pointer must pass through it rather than stop there.
+ * [sharpFilm]: this version can show the film on a layer of its own, which can be switched off.
+ * [plain]: this version has a flat screen (a monitor or a phone) and can show just the film on it.
+ * [cinema]: false where there is no cinema to set up (a phone, which only shows the film).
  * [onHide] puts the bar away until the viewer asks for it again.
  */
 @Composable
@@ -74,6 +86,10 @@ fun ControlsPanel(
     environments: List<Environment> = Environment.entries,
     onSheet: (Boolean) -> Unit = {},
     together: app.marqueevr.party.Together? = null,
+    onFilled: (Float) -> Unit = {},
+    sharpFilm: Boolean = false,
+    plain: Boolean = false,
+    cinema: Boolean = true,
     onHide: () -> Unit,
 ) {
   FollowMenuColour(model)
@@ -85,9 +101,11 @@ fun ControlsPanel(
   // Starts closed for each film.
   var sheet by remember(state.item.ratingKey) { mutableStateOf(Sheet.None) }
   LaunchedEffect(sheet) { onSheet(sheet != Sheet.None) }
+  BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+  val whole = constraints.maxHeight.coerceAtLeast(1)
   Column(
-      Modifier.fillMaxSize(),
-      verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
+      Modifier.fillMaxWidth().onSizeChanged { onFilled(it.height / whole.toFloat()) },
+      verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     together?.let { InviteBanner(it) }
     if (sheet != Sheet.None) {
@@ -102,12 +120,13 @@ fun ControlsPanel(
       ) {
         when (sheet) {
           Sheet.Cinema -> CinemaSheet(model, environments)
-          Sheet.Picture -> PictureSheet(state, model)
+          Sheet.Picture -> PictureSheet(state, model, sharpFilm)
           else -> TracksSheet(state, model)
         }
       }
     }
-    Transport(state, model, sheet, onHide) { sheet = if (sheet == it) Sheet.None else it }
+    Transport(state, model, sheet, plain, cinema, onHide) { sheet = if (sheet == it) Sheet.None else it }
+  }
   }
 }
 
@@ -116,6 +135,8 @@ private fun Transport(
     state: PlayingState,
     model: AppModel,
     sheet: Sheet,
+    plain: Boolean,
+    cinema: Boolean,
     onHide: () -> Unit,
     onSheet: (Sheet) -> Unit,
 ) {
@@ -150,6 +171,16 @@ private fun Transport(
       }
       if (state.error != null) Pill("Try again", selected = true) { model.retry() }
       if (!guest) SkipButton(model)
+      if (plain && state.format.projection == Projection.Flat) {
+        val on by model.plainFilm.collectAsState()
+        RoundButton(
+            if (on) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+            if (on) "Back to the cinema" else "Just the film, full screen",
+            size = 48.dp,
+        ) {
+          model.setPlainFilm(!on)
+        }
+      }
       RoundButton(Icons.Default.KeyboardArrowDown, "Hide the player bar", size = 48.dp) { onHide() }
       RoundButton(Icons.Default.Close, "Stop and go back", size = 48.dp) { model.closePlayer() }
     }
@@ -157,7 +188,7 @@ private fun Transport(
     SeekBar(model, enabled = !guest)
 
     Row(verticalAlignment = Alignment.CenterVertically) {
-      SheetButton("Cinema", Icons.Default.Theaters, sheet == Sheet.Cinema) { onSheet(Sheet.Cinema) }
+      if (cinema) SheetButton("Cinema", Icons.Default.Theaters, sheet == Sheet.Cinema) { onSheet(Sheet.Cinema) }
       Spacer(Modifier.weight(1f))
       if (guest) {
         Label("The host controls playback", color = Palette.Muted)
@@ -192,7 +223,7 @@ private fun Transport(
       }
     }
     // The cinema sheet has the same settings.
-    if (sheet != Sheet.Cinema && state.format.projection == Projection.Flat) ScreenSize(model)
+    if (cinema && sheet != Sheet.Cinema && state.format.projection == Projection.Flat) ScreenSize(model)
   }
 }
 
@@ -273,6 +304,7 @@ private fun SheetButton(
 @Composable
 private fun CinemaSheet(model: AppModel, environments: List<Environment>) {
   val cinema by model.cinema.collectAsState()
+  val pads by model.pads.collectAsState()
   Choices("Place", environments, cinema.environment, { it.label }) {
     model.setCinema(cinema.copy(environment = it))
   }
@@ -282,7 +314,7 @@ private fun CinemaSheet(model: AppModel, environments: List<Environment>) {
       model.setCinema(cinema.copy(seat = it, chair = -1))
     }
     Label(
-        "Or point at any seat and pull the trigger to sit there.",
+        "Or point at any seat and press ${pads.names(PadAction.Select)} to sit there.",
         Modifier.padding(top = 6.dp),
         size = 15,
         color = Palette.Muted,
@@ -292,7 +324,7 @@ private fun CinemaSheet(model: AppModel, environments: List<Environment>) {
     }
     if (cinema.snacks) {
       Label(
-          "Reach into the bowl or the tub beside you and hold the grip button. Let go to throw.",
+          "Reach into the bowl or the tub beside you and hold ${pads.names(PadAction.Grab)}. Let go to throw.",
           size = 15,
           color = Palette.Muted,
           lines = 2,
@@ -312,7 +344,7 @@ private fun CinemaSheet(model: AppModel, environments: List<Environment>) {
   }
   if (cinema.environment.isFree) {
     Label(
-        "Push the joystick up or down to resize the screen. To move it, hold the grip button and point.",
+        "To move the screen, point at the bar under it, hold ${pads.names(PadAction.Grab)} and point. Push the stick up or down meanwhile to resize it.",
         size = 15,
         color = Palette.Muted,
         lines = 2,
@@ -326,13 +358,15 @@ private fun CinemaSheet(model: AppModel, environments: List<Environment>) {
       model.setCinema(cinema.copy(screenGlow = it))
     }
   }
+  BarHideChoices(model)
+  HandLockChoice(model)
   Pill("Reset to defaults") {
     model.setCinema(CinemaSettings(environment = cinema.environment))
   }
 }
 
 @Composable
-private fun PictureSheet(state: PlayingState, model: AppModel) {
+private fun PictureSheet(state: PlayingState, model: AppModel, sharpFilm: Boolean) {
   val options by model.options.collectAsState()
   Choices("3D format", Stereo.entries, state.format.stereo, { it.label }) {
     model.setFormat(state.format.copy(stereo = it))
@@ -342,6 +376,10 @@ private fun PictureSheet(state: PlayingState, model: AppModel) {
   }
   Choices("Quality", Quality.entries, options.quality, { it.label }) {
     model.setOptions(options.copy(quality = it))
+  }
+  if (sharpFilm) {
+    val sharp by model.sharpFilm.collectAsState()
+    Choices("Sharper picture (switch off if the film doesn't show)", listOf(true, false), sharp, ::onOff, model::setSharpFilm)
   }
   if (state.plan?.part?.video?.isHdr == true) {
     Choices("Convert HDR on the server", listOf(true, false), options.convertHdr, ::onOff) {
@@ -367,9 +405,31 @@ private fun TracksSheet(state: PlayingState, model: AppModel) {
   }
 }
 
+/** Whether bare hands' gestures do anything. Also on the buttons page in Settings. */
+@Composable
+internal fun HandLockChoice(model: AppModel) {
+  val locked by model.handsLocked.collectAsState()
+  Choices("Hand gestures (hold a middle-finger pinch to switch)", listOf(true, false), !locked, ::onOff) {
+    model.setHandsLocked(!it)
+  }
+}
+
+/** Whether the player bar puts itself away, and when. Also on its own page in Settings. */
+@Composable
+internal fun BarHideChoices(model: AppModel) {
+  val hide by model.barHide.collectAsState()
+  Choices("Player bar hides by itself", listOf(true, false), hide.on, ::onOff) { model.setBarHide(hide.copy(on = it)) }
+  if (hide.on) {
+    val range = BarHide.SECONDS.first.toFloat()..BarHide.SECONDS.last.toFloat()
+    Setting("Hides after", hide.seconds.toFloat(), range, { "${it.roundToInt()} s" }) {
+      model.setBarHide(hide.copy(seconds = it.roundToInt()))
+    }
+  }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun <T> Choices(
+internal fun <T> Choices(
     title: String,
     choices: List<T>,
     selected: T?,

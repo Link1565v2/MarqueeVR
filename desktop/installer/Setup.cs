@@ -1,7 +1,8 @@
-// MarqueeVR-Setup.exe: installs Marquee VR for this Windows user (no administrator needed), and,
+// StormLight-Setup.exe: installs StormLight for this Windows user (no administrator needed), and,
 // copied into the install folder as uninstall.exe, removes it again.
 // The app itself travels inside as the resource "app.zip". Built by make-setup.ps1.
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -11,16 +12,39 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Marquee VR setup")]
-[assembly: AssemblyProduct("Marquee VR")]
+[assembly: AssemblyTitle("StormLight setup")]
+[assembly: AssemblyProduct("StormLight")]
 [assembly: AssemblyVersion("0.1.0.0")]
 [assembly: AssemblyFileVersion("0.1.0.0")]
 
 static class Setup {
-  public const string Name = "Marquee VR";
+  public const string Name = "StormLight";
+  /** What the app was called before, and still is in the places an update has to find: the Run entry and old shortcuts. */
+  public const string OldName = "Marquee VR";
+  /** The program setup installs, and its name before: an update finds the old one and takes it away. */
+  public const string Exe = "StormLight.exe";
+  public const string OldExe = "MarqueeVR.exe";
   public const string Version = "0.1.0";
   public const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MarqueeVR";
   public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+  /**
+   * The list, kept in the install folder, of what setup put there: one top-level name a line.
+   * It's written before anything else and removed after everything else, so a folder with it
+   * in is StormLight's even when an install or an uninstall stopped half way.
+   */
+  public const string Manifest = "install-files.txt";
+
+  /** A picture built into this program by make-setup.ps1, or null if it was built without it. */
+  public static T Art<T>(string name, Func<Stream, T> read) where T : class {
+    try {
+      Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
+      return stream == null ? null : read(stream);
+    } catch (Exception) {
+      return null;
+    }
+  }
+  /** What every version so far has put in the folder, for installs from before the list was kept. */
+  static readonly string[] KnownFiles = { "lib", "runtime", "native", "jcef", Exe, OldExe, "uninstall.exe" };
 
   public static readonly Color Background = Color.FromArgb(0x1A, 0x14, 0x10);
   public static readonly Color Raised = Color.FromArgb(0x2A, 0x22, 0x1C);
@@ -37,16 +61,23 @@ static class Setup {
       return Uninstaller.Run(args[1]) ? 0 : 1;
     }
     if (Path.GetFileName(self).ToLowerInvariant().StartsWith("uninstall") || Array.IndexOf(args, "/uninstall") >= 0) {
-      string copy = Path.Combine(Path.GetTempPath(), "MarqueeVR-uninstall.exe");
-      File.Copy(self, copy, true);
-      Process.Start(copy, "/uninstall-from \"" + Path.GetDirectoryName(self) + "\"");
+      string copy = Path.Combine(Path.GetTempPath(), "StormLight-uninstall.exe");
+      try {
+        File.Copy(self, copy, true);
+        Process.Start(copy, "/uninstall-from \"" + Path.GetDirectoryName(self) + "\"");
+      } catch (Exception e) {
+        // Most often an uninstall that is already open, holding the copy.
+        MessageBox.Show("The uninstaller couldn't start: " + e.Message + "\n\nIf it's already open, finish there. Otherwise try again.",
+            "Uninstall StormLight", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return 1;
+      }
       return 0;
     }
     Application.Run(new SetupForm());
     return 0;
   }
 
-  /** Stops Marquee VR if it's running from [folder], so its files can be replaced or removed. */
+  /** Stops StormLight if it's running from [folder], so its files can be replaced or removed. */
   public static void StopRunning(string folder) {
     string prefix = Path.GetFullPath(folder).TrimEnd('\\') + "\\";
     foreach (Process process in Process.GetProcesses()) {
@@ -62,12 +93,73 @@ static class Setup {
     }
   }
 
+  /** StormLight is, or was being, installed in [folder]: only then are files in it ours to replace or remove. */
+  public static bool IsInstall(string folder) {
+    return File.Exists(Path.Combine(folder, Exe)) || File.Exists(Path.Combine(folder, OldExe)) || File.Exists(Path.Combine(folder, Manifest));
+  }
+
+  /** [folder] is somebody else's: it has things in it and StormLight isn't one of them. */
+  public static bool HoldsOtherThings(string folder) {
+    try {
+      if (File.Exists(folder)) return true;
+      return Directory.Exists(folder) && !IsInstall(folder) && Directory.GetFileSystemEntries(folder).Length > 0;
+    } catch (Exception) {
+      return true; // It can't be looked into, so it isn't ours.
+    }
+  }
+
+  /** A plain name directly inside the install folder, never a path that could lead out of it. */
+  static bool PlainName(string name) {
+    return name.Length > 0 && name != "." && name != ".." && name.IndexOfAny(new char[] { '\\', '/', ':' }) < 0
+        && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+  }
+
+  /** The top-level name of a path inside the app's zip, or null where it has none worth keeping. */
+  public static string TopName(string entry) {
+    string name = entry.Split('/', '\\')[0].Trim();
+    return PlainName(name) ? name : null;
+  }
+
+  /** The names in [folder]'s list of installed files; none where there is no list. */
+  public static List<string> ListedFiles(string folder) {
+    List<string> names = new List<string>();
+    string file = Path.Combine(folder, Manifest);
+    if (!File.Exists(file)) return names;
+    foreach (string line in File.ReadAllLines(file)) {
+      string name = line.Trim();
+      if (PlainName(name) && !Has(names, name) && !Same(name, Manifest)) names.Add(name);
+    }
+    return names;
+  }
+
+  /** What an uninstall removes from [folder]: what the list says, or what setup is known to install. */
+  public static List<string> FilesToRemove(string folder) {
+    List<string> names = ListedFiles(folder);
+    return names.Count > 0 ? names : new List<string>(KnownFiles);
+  }
+
+  public static bool Has(List<string> names, string name) {
+    return names.Exists(each => Same(each, name));
+  }
+
+  public static bool Same(string a, string b) {
+    return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+  }
+
   public static string StartMenuShortcut() {
     return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), Name + ".lnk");
   }
 
   public static string DesktopShortcut() {
     return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Name + ".lnk");
+  }
+
+  /** The Start menu and desktop shortcuts from when the app was called Marquee VR. */
+  public static void RemoveOldShortcuts() {
+    foreach (Environment.SpecialFolder place in new[] { Environment.SpecialFolder.Programs, Environment.SpecialFolder.DesktopDirectory }) {
+      string old = Path.Combine(Environment.GetFolderPath(place), OldName + ".lnk");
+      try { if (File.Exists(old)) File.Delete(old); } catch (Exception) { }
+    }
   }
 
   /** A Windows shortcut, made with the shell's own scripting object. */
@@ -128,7 +220,7 @@ class SetupForm : Form {
 
   public SetupForm() {
     Text = Setup.Name + " setup";
-    Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+    Icon = Setup.Art("stormlight.ico", stream => new Icon(stream, 64, 64)) ?? Icon.ExtractAssociatedIcon(Application.ExecutablePath);
     FormBorderStyle = FormBorderStyle.FixedSingle;
     MaximizeBox = false;
     StartPosition = FormStartPosition.CenterScreen;
@@ -145,9 +237,18 @@ class SetupForm : Form {
     logo.SetBounds(28, 26, 56, 56);
     Controls.Add(logo);
 
-    Label title = Setup.Text("Marquee VR", 20f, Setup.Gold, true);
-    title.SetBounds(96, 22, 420, 40);
-    Controls.Add(title);
+    Image name = Setup.Art("setup-name.png", stream => Image.FromStream(stream));
+    if (name != null) {
+      PictureBox title = new PictureBox();
+      title.Image = name;
+      title.SizeMode = PictureBoxSizeMode.Zoom;
+      title.SetBounds(98, 24, 34 * name.Width / name.Height, 34);
+      Controls.Add(title);
+    } else {
+      Label title = Setup.Text("StormLight", 20f, Setup.Gold, true);
+      title.SetBounds(96, 22, 420, 40);
+      Controls.Add(title);
+    }
     Label line = Setup.Text("Your Plex library in a virtual cinema. Version " + Setup.Version + ".", 10f, Setup.Muted, false);
     line.SetBounds(98, 60, 440, 24);
     Controls.Add(line);
@@ -156,7 +257,7 @@ class SetupForm : Form {
     where.SetBounds(28, 108, 200, 22);
     Controls.Add(where);
     folder.Text = ExistingFolder() ?? Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\Marquee VR");
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\StormLight");
     folder.BackColor = Setup.Raised;
     folder.ForeColor = Color.White;
     folder.BorderStyle = BorderStyle.FixedSingle;
@@ -169,7 +270,7 @@ class SetupForm : Form {
 
     Option(desktop, "Put a shortcut on the desktop", true, 180);
     Option(startup, "Start with Windows, by the clock (passes friends on to your Quest's rooms)", true, 210);
-    Option(open, "Open Marquee VR when setup finishes", true, 240);
+    Option(open, "Open StormLight when setup finishes", true, 240);
     if (extra > 0) {
       Option(steam, "Add it to Steam, with its artwork", true, 270);
       Option(vrLibrary, "Also list it in SteamVR's library (Steam then tags it as VR)", true, 300);
@@ -219,8 +320,8 @@ class SetupForm : Form {
 
   void Browse() {
     using (FolderBrowserDialog dialog = new FolderBrowserDialog()) {
-      dialog.Description = "Choose where Marquee VR goes. A \"Marquee VR\" folder is made inside it.";
-      if (dialog.ShowDialog(this) == DialogResult.OK) folder.Text = Path.Combine(dialog.SelectedPath, "Marquee VR");
+      dialog.Description = "Choose where StormLight goes. A \"StormLight\" folder is made inside it.";
+      if (dialog.ShowDialog(this) == DialogResult.OK) folder.Text = Path.Combine(dialog.SelectedPath, "StormLight");
     }
   }
 
@@ -231,13 +332,25 @@ class SetupForm : Form {
     }
     string target = folder.Text.Trim();
     if (target.Length == 0) return;
+    // A folder with other things in it (Documents, a games folder) gets StormLight in a folder of
+    // its own inside, as Browse does, so nothing of theirs is replaced now or removed on uninstall.
+    bool moved = false;
+    if (Setup.HoldsOtherThings(target)) {
+      target = Path.Combine(target, Setup.Name);
+      folder.Text = target;
+      moved = true;
+      if (Setup.HoldsOtherThings(target)) {
+        status.Text = "That folder has other things in it. Choose an empty folder, or one StormLight is already in.";
+        return;
+      }
+    }
     bool desktopLink = desktop.Checked, atStartup = startup.Checked, openAfter = open.Checked;
     bool toSteam = steam.Checked && SteamLibrary.Installed;
     bool inVrLibrary = vrLibrary.Checked;
     steamVr = inVrLibrary;
     foreach (Control control in Controls) if (control is CheckBox || control is Button || control is TextBox) control.Enabled = false;
     progress.Visible = true;
-    status.Text = "Installing…";
+    status.Text = moved ? "That folder has other things in it, so StormLight goes in its own folder inside. Installing…" : "Installing…";
     Thread worker = new Thread(delegate() {
       try {
         Copy(target);
@@ -245,7 +358,7 @@ class SetupForm : Form {
         string steamProblem = null;
         if (toSteam) {
           try {
-            SteamLibrary.Add(Path.Combine(target, "MarqueeVR.exe"), inVrLibrary);
+            SteamLibrary.Add(Path.Combine(target, Setup.Exe), inVrLibrary);
           } catch (Exception e) {
             steamProblem = e.Message;
           }
@@ -260,16 +373,34 @@ class SetupForm : Form {
   }
 
   void Copy(string target) {
-    Setup.StopRunning(target);
-    Directory.CreateDirectory(target);
-    // Old jars and runtime files would linger next to new ones, and Java loads every jar it finds.
-    foreach (string part in new string[] { "lib", "runtime", "native" }) {
-      string path = Path.Combine(target, part);
-      if (Directory.Exists(path)) Directory.Delete(path, true);
+    // Install() has already turned away a folder with other people's things in it; checked again
+    // here so nothing below can ever run on one.
+    if (Setup.HoldsOtherThings(target)) throw new IOException("That folder has other things in it.");
+    if (Setup.IsInstall(target)) {
+      // An update. Nothing is stopped or cleared in a folder that isn't StormLight's already.
+      Setup.StopRunning(target);
+      // The program under its old name: the shortcuts, Steam and the Run entry are all pointed at the new one below.
+      string old = Path.Combine(target, Setup.OldExe);
+      if (File.Exists(old)) File.Delete(old);
+      // Old jars, runtime and browser files would linger next to new ones, and Java loads every jar it finds.
+      foreach (string part in new string[] { "lib", "runtime", "native", "jcef" }) {
+        string path = Path.Combine(target, part);
+        if (Directory.Exists(path)) Directory.Delete(path, true);
+      }
     }
+    Directory.CreateDirectory(target);
     string root = Path.GetFullPath(target).TrimEnd('\\') + "\\";
     using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("app.zip"))
     using (ZipArchive zip = new ZipArchive(stream, ZipArchiveMode.Read)) {
+      // The list of what goes in, written first: uninstall removes these and nothing else. Names
+      // an earlier version listed stay on it, so what that version left is still removed.
+      List<string> names = Setup.ListedFiles(target);
+      foreach (ZipArchiveEntry entry in zip.Entries) {
+        string top = Setup.TopName(entry.FullName);
+        if (top != null && !Setup.Has(names, top) && !Setup.Same(top, Setup.Manifest)) names.Add(top);
+      }
+      if (!Setup.Has(names, "uninstall.exe")) names.Add("uninstall.exe");
+      File.WriteAllLines(Path.Combine(target, Setup.Manifest), names.ToArray());
       int count = zip.Entries.Count, done = 0;
       foreach (ZipArchiveEntry entry in zip.Entries) {
         string path = Path.GetFullPath(Path.Combine(target, entry.FullName));
@@ -291,13 +422,14 @@ class SetupForm : Form {
   }
 
   static void Finish(string target, bool desktopLink, bool atStartup) {
-    string exe = Path.Combine(target, "MarqueeVR.exe");
+    Setup.RemoveOldShortcuts();
+    string exe = Path.Combine(target, Setup.Exe);
     Setup.MakeShortcut(Setup.StartMenuShortcut(), exe, "", "Watch your Plex library in a virtual cinema");
     if (desktopLink) Setup.MakeShortcut(Setup.DesktopShortcut(), exe, "", "Watch your Plex library in a virtual cinema");
     else if (File.Exists(Setup.DesktopShortcut())) File.Delete(Setup.DesktopShortcut());
     using (RegistryKey run = Registry.CurrentUser.CreateSubKey(Setup.RunKey)) {
-      if (atStartup) run.SetValue(Setup.Name, "\"" + exe + "\" --background");
-      else run.DeleteValue(Setup.Name, false);
+      if (atStartup) run.SetValue(Setup.OldName, "\"" + exe + "\" --background");
+      else run.DeleteValue(Setup.OldName, false);
     }
     long size = 0;
     foreach (string file in Directory.GetFiles(target, "*", SearchOption.AllDirectories)) size += new FileInfo(file).Length;
@@ -316,7 +448,7 @@ class SetupForm : Form {
 
   void Done(string target, bool openAfter, bool toSteam, string steamProblem) {
     progress.Value = 100;
-    status.Text = "Marquee VR is installed. It's in your Start menu, and lives by the clock while it runs.";
+    status.Text = "StormLight is installed. It's in your Start menu, and lives by the clock while it runs.";
     install.Text = "Close";
     install.Enabled = true;
     finished = true;
@@ -324,14 +456,14 @@ class SetupForm : Form {
     openNow.Visible = true;
     AcceptButton = openNow;
     if (steamProblem != null) {
-      MessageBox.Show(this, "Marquee VR is installed, but it couldn't be added to Steam: " + steamProblem +
+      MessageBox.Show(this, "StormLight is installed, but it couldn't be added to Steam: " + steamProblem +
           "\n\nYou can add it yourself with Add a Non-Steam Game, with --play as its launch option.",
-          "Marquee VR setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+          "StormLight setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     } else if (toSteam && SteamLibrary.Running) {
       // Steam reads its library only as it starts.
-      if (MessageBox.Show(this, "Marquee VR is in your Steam library now, but Steam is open and won't show it until it restarts." +
-              "\n\nRestart Steam now?", "Marquee VR setup", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes) {
-        string exe = Path.Combine(target, "MarqueeVR.exe");
+      if (MessageBox.Show(this, "StormLight is in your Steam library now, but Steam is open and won't show it until it restarts." +
+              "\n\nRestart Steam now?", "StormLight setup", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes) {
+        string exe = Path.Combine(target, Setup.Exe);
         bool vr = steamVr;
         steamRestart = new Thread(delegate() { SteamLibrary.Restart(delegate { SteamLibrary.Add(exe, vr); }); });
         steamRestart.IsBackground = false;
@@ -342,8 +474,8 @@ class SetupForm : Form {
   }
 
   /**
-   * Opens Marquee VR and closes setup. While Steam restarts, it waits for Steam to be back and
-   * signed in first, so Marquee VR opens through Steam and Steam knows it's running.
+   * Opens StormLight and closes setup. While Steam restarts, it waits for Steam to be back and
+   * signed in first, so StormLight opens through Steam and Steam knows it's running.
    */
   void OpenNow() {
     string target = installedIn;
@@ -352,7 +484,7 @@ class SetupForm : Form {
     install.Enabled = false;
     Thread restart = steamRestart;
     if (restart != null && (restart.IsAlive || !SteamLibrary.Ready)) {
-      status.Text = "Waiting for Steam to restart, then Marquee VR opens…";
+      status.Text = "Waiting for Steam to restart, then StormLight opens…";
     }
     Thread opener = new Thread(delegate() {
       if (restart != null) {
@@ -360,7 +492,7 @@ class SetupForm : Form {
         SteamLibrary.WaitUntilReady(90);
       }
       BeginInvoke((MethodInvoker) delegate {
-        ProcessStartInfo start = new ProcessStartInfo(Path.Combine(target, "MarqueeVR.exe"));
+        ProcessStartInfo start = new ProcessStartInfo(Path.Combine(target, Setup.Exe));
         start.WorkingDirectory = target;
         Process.Start(start);
         Close();
@@ -379,25 +511,51 @@ class SetupForm : Form {
 }
 
 static class Uninstaller {
+  /**
+   * Deletes what setup put in [folder] and nothing else, then the folder itself if that left it
+   * empty. The program, the uninstaller and the list go last, in that order: if a file is in use
+   * and this stops part way, the folder still counts as an install and uninstalling again finishes.
+   */
+  static void RemoveFiles(string folder) {
+    List<string> last = new List<string> { Setup.Exe, Setup.OldExe, "uninstall.exe" };
+    foreach (string name in Setup.FilesToRemove(folder)) if (!Setup.Has(last, name)) Remove(Path.Combine(folder, name));
+    foreach (string name in last) Remove(Path.Combine(folder, name));
+    Remove(Path.Combine(folder, Setup.Manifest));
+    if (Directory.GetFileSystemEntries(folder).Length == 0) Directory.Delete(folder, false);
+  }
+
+  static void Remove(string path) {
+    if (Directory.Exists(path)) Directory.Delete(path, true);
+    else if (File.Exists(path)) File.Delete(path);
+  }
+
   public static bool Run(string folder) {
-    if (MessageBox.Show("Remove Marquee VR from this PC?\n\nYour Plex sign-in and settings in AppData are kept, in case you install it again.",
-            "Uninstall Marquee VR", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) {
+    if (MessageBox.Show("Remove StormLight from this PC?\n\nYour Plex sign-in and settings in AppData are kept, in case you install it again.",
+            "Uninstall StormLight", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) {
       return false;
     }
     try {
-      Setup.StopRunning(folder);
-      Thread.Sleep(500);
-      if (File.Exists(Path.Combine(folder, "MarqueeVR.exe")) && Directory.Exists(folder)) Directory.Delete(folder, true);
+      // Checked before anything is stopped or deleted: a folder StormLight isn't in is left alone.
+      if (Directory.Exists(folder) && Setup.IsInstall(folder)) {
+        // Not from inside the folder, or Windows won't let it go.
+        Environment.CurrentDirectory = Path.GetTempPath();
+        Setup.StopRunning(folder);
+        Thread.Sleep(500);
+        RemoveFiles(folder);
+      }
+      Setup.RemoveOldShortcuts();
       if (File.Exists(Setup.StartMenuShortcut())) File.Delete(Setup.StartMenuShortcut());
       if (File.Exists(Setup.DesktopShortcut())) File.Delete(Setup.DesktopShortcut());
-      using (RegistryKey run = Registry.CurrentUser.CreateSubKey(Setup.RunKey)) run.DeleteValue(Setup.Name, false);
+      using (RegistryKey run = Registry.CurrentUser.CreateSubKey(Setup.RunKey)) run.DeleteValue(Setup.OldName, false);
       Registry.CurrentUser.DeleteSubKeyTree(Setup.UninstallKey, false);
       try { SteamLibrary.Remove(folder); } catch (Exception) { } // Steam's own list can be tidied by hand.
-      MessageBox.Show("Marquee VR has been removed.", "Uninstall Marquee VR", MessageBoxButtons.OK, MessageBoxIcon.Information);
+      MessageBox.Show(Directory.Exists(folder) && Setup.HoldsOtherThings(folder)
+          ? "StormLight has been removed. Other files in its folder were left where they are."
+          : "StormLight has been removed.", "Uninstall StormLight", MessageBoxButtons.OK, MessageBoxIcon.Information);
       return true;
     } catch (Exception e) {
-      MessageBox.Show("Marquee VR couldn't be removed completely: " + e.Message + "\n\nQuit it from the tray and try again.",
-          "Uninstall Marquee VR", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+      MessageBox.Show("StormLight couldn't be removed completely: " + e.Message + "\n\nQuit it from the tray and try again.",
+          "Uninstall StormLight", MessageBoxButtons.OK, MessageBoxIcon.Warning);
       return false;
     }
   }

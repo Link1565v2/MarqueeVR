@@ -1,7 +1,7 @@
 package app.marqueevr.plex
 
 import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 enum class TimelineState(val wire: String) {
   Playing("playing"),
@@ -132,13 +132,21 @@ class PlexServer(
           )
           .toString()
 
-  /** Builds an address on this server. Tokens always travel in headers, never in the address. */
-  fun url(path: String, vararg params: Pair<String, String>): HttpUrl =
-      (baseUrl.toString().trimEnd('/') + path)
-          .toHttpUrl()
-          .newBuilder()
-          .apply { params.forEach { (name, value) -> addQueryParameter(name, value) } }
-          .build()
+  /**
+   * Builds an address on this server. Tokens always travel in headers, never in the address. Some paths come
+   * from the server's own replies, so one that doesn't make an address, or makes one somewhere other than this
+   * server (the token would follow it there), is refused.
+   */
+  fun url(path: String, vararg params: Pair<String, String>): HttpUrl {
+    val built = (baseUrl.toString().trimEnd('/') + path).toHttpUrlOrNull()
+    if (built == null || built.scheme != baseUrl.scheme || built.host != baseUrl.host || built.port != baseUrl.port) {
+      throw PlexException("The Plex server sent an address this app can't use.")
+    }
+    return built
+        .newBuilder()
+        .apply { params.forEach { (name, value) -> addQueryParameter(name, value) } }
+        .build()
+  }
 
   /** True when this server lets in someone else's [token]. */
   suspend fun accepts(token: String): Boolean =
@@ -149,7 +157,7 @@ class PlexServer(
         false
       }
 
-  fun requestHeaders(): Map<String, String> = http.identity.headers() + ("X-Plex-Token" to token)
+  fun requestHeaders(): Map<String, String> = http.identity.headers() + (PLEX_TOKEN_HEADER to token)
 
   private suspend fun get(path: String, vararg params: Pair<String, String>): MediaContainer {
     val body = http.get(url(path, *params), token)

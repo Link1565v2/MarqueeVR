@@ -117,8 +117,10 @@ private fun Found(state: StormAmpState, link: StormAmpLink, wide: Modifier) {
 private fun Asking(state: StormAmpState, link: StormAmpLink, wide: Modifier) {
   val who = state.account?.let { "as $it" } ?: "with your Plex account"
   Label("Connect to StormAmp at ${state.address} $who?", wide, size = 22, weight = FontWeight.SemiBold, lines = 3)
+  // Where a look around the network found it, when that isn't the address itself.
+  state.via?.let { Label("Found at $it on this network.", wide, size = 15, color = Palette.Muted, lines = 2) }
   Label(
-      "Marquee VR will sign you in to StormAmp with your Plex sign-in, once, so you don't have to sign in again. " +
+      "StormLight will sign you in to StormAmp with your Plex sign-in, once, so you don't have to sign in again. " +
           "StormAmp checks your Plex account the same way it does when you sign in there, and doesn't keep your " +
           "Plex sign-in. You can disconnect here, and StormAmp's owner can too, under Services › Marquee VR.",
       wide,
@@ -136,7 +138,7 @@ private fun Asking(state: StormAmpState, link: StormAmpLink, wide: Modifier) {
 }
 
 /**
- * The strip under StormAmp's page on PC: back to Marquee VR, and the keys while one of the page's text boxes is in
+ * The strip under StormAmp's page on PC: back to StormLight, and the keys while one of the page's text boxes is in
  * use. The rest of its panel is left clear.
  */
 @Composable
@@ -154,10 +156,10 @@ fun StormAmpBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      Pill("Back to Marquee VR", selected = true, onClick = onBack)
+      Pill("Back to StormLight", selected = true, onClick = onBack)
       Label("StormAmp · $address", Modifier.weight(1f), size = 15, color = Palette.Muted)
       if (typing) Pill("Hide Keys", onClick = onHideKeys)
     }
-    if (typing) VrKeyboard(onType, onErase)
+    if (typing) VrKeyboard(onType, onErase = onErase)
   }
 }

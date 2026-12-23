@@ -314,9 +314,10 @@ fun ScreenPlacement.hit(from: V3, to: V3): Contact? {
 
 /**
  * A hand, as it is this frame. A tracked hand with no controller in it is [bare]: it shakes more,
- * so it reaches a little further.
+ * so it reaches a little further. [tracked]: its fingers are only seen by the headset's cameras,
+ * which notice them open late and lose sight of them at times.
  */
-class Hand(val id: Int, val at: V3, val grip: Boolean, val bare: Boolean = false)
+class Hand(val id: Int, val at: V3, val grip: Boolean, val bare: Boolean = false, val tracked: Boolean = false)
 
 /** Something let go of: what it is, where, and how fast it went. */
 class Thrown(val kind: Snack, val at: V3, val velocity: V3)
@@ -355,6 +356,16 @@ class Snacks(private val random: Random = Random(11)) {
   private val gripping = HashMap<Int, Boolean>()
   private val trails = HashMap<Int, ArrayDeque<Pair<Float, V3>>>()
   private var time = 0f
+  /** Hands without a controller, which are seen late and lose their way more. */
+  private val tracked = HashSet<Int>()
+  /** Since when such a hand has been open, or out of sight, while it still holds on. */
+  private val opened = HashMap<Int, Float>()
+  private val lost = HashMap<Int, Float>()
+  /** When each hand last closed on something. */
+  private val grabbed = HashMap<Int, Float>()
+
+  /** The way the viewer looks, which throws are helped towards. */
+  var look: V3? = null
 
   /** The basket and the tub, beside the viewer. Null where there are none. */
   var tray: Pair<Shown, Shown>? = null
@@ -404,8 +415,19 @@ class Snacks(private val random: Random = Random(11)) {
     time += dt
     for (hand in hands) handle(hand)
     // A hand that goes out of sight mid-throw, as tracked hands do, throws at the speed it last had.
+    // It gets a moment to come back first: hands are often lost behind the head as they wind up.
     for (id in gripping.keys.toList()) {
-      if (hands.none { it.id == id }) release(id, trails[id]?.let(::velocity) ?: V3(0f, 0f, 0f))
+      if (hands.any { it.id == id }) continue
+      if (id in tracked && holding(id) != null && time - lost.getOrPut(id) { time } < LOST) continue
+      lost.remove(id)
+      opened.remove(id)
+      var v = trails[id]?.let { throwing(id, it) } ?: V3(0f, 0f, 0f)
+      // Never seen again after winding up, so not on its way down: it was thrown where the viewer looks.
+      val ahead = ahead()
+      if (id in tracked && ahead != null && v.length() > 1.2f && v.dot(ahead) < 0f && v.y > -0.3f * v.length()) {
+        v = ahead * max(v.length(), REAL_THROW + 1f)
+      }
+      release(id, v, aims = true)
     }
     // One step a frame on the headset: paths are checked from end to end, so nothing slips through.
     val steps = max(1, (dt / 0.015f).toInt())
@@ -414,13 +436,31 @@ class Snacks(private val random: Random = Random(11)) {
   }
 
   private fun handle(hand: Hand) {
+    lost.remove(hand.id)
+    if (hand.tracked) tracked += hand.id else tracked -= hand.id
     val trail = trails.getOrPut(hand.id) { ArrayDeque() }
     trail.addLast(time to hand.at)
-    while (trail.size > 2 && time - trail.first().first > 0.09f) trail.removeFirst()
+    while (trail.size > 2 && time - trail.first().first > MEMORY) trail.removeFirst()
     val was = gripping[hand.id] ?: false
-    gripping[hand.id] = hand.grip
-    if (hand.grip && !was) grab(hand)
-    if (!hand.grip && was) release(hand.id, velocity(trail))
+    if (hand.grip) {
+      opened.remove(hand.id)
+      gripping[hand.id] = true
+      if (!was) {
+        grabbed[hand.id] = time
+        grab(hand)
+      } else if (hand.tracked && swung(hand.id, trail) && holding(hand.id) != null) {
+        // Fingers are seen to open well after they do, so a swing that is over has thrown.
+        release(hand.id, throwing(hand.id, trail), aims = true)
+        gripping[hand.id] = true // Nothing new is picked up until it opens.
+      }
+    } else if (was) {
+      // A moving hand can seem to open for a frame: only one that stays open lets go.
+      val since = opened.getOrPut(hand.id) { time }
+      if (!hand.tracked || time - since >= OPEN) {
+        release(hand.id, throwing(hand.id, trail), aims = true)
+        gripping[hand.id] = false
+      }
+    }
     for (piece in pieces) if (piece.hand == hand.id) {
       piece.at = hand.at + piece.grip
       piece.resting = false
@@ -428,15 +468,74 @@ class Snacks(private val random: Random = Random(11)) {
     }
   }
 
-  private fun velocity(trail: ArrayDeque<Pair<Float, V3>>): V3 {
-    if (trail.size < 2) return V3(0f, 0f, 0f)
-    val (t0, p0) = trail.first()
-    val (t1, p1) = trail.last()
+  /** The way the viewer looks along the ground, or null when that isn't known. */
+  private fun ahead(): V3? = look?.let { V3(it.x, 0f, it.z) }?.takeIf { it.length() > 0.05f }?.normalized()
+
+  /** How fast the hand went over the [span] seconds up to sample [end] of its [trail]. */
+  private fun velocity(trail: ArrayDeque<Pair<Float, V3>>, end: Int = trail.size - 1, span: Float = 0.09f): V3 {
+    if (end < 1) return V3(0f, 0f, 0f)
+    val (t1, p1) = trail[end]
+    var start = end - 1
+    while (start > 0 && t1 - trail[start - 1].first <= span) start--
+    val (t0, p0) = trail[start]
     val dt = t1 - t0
     if (dt < 0.02f) return V3(0f, 0f, 0f)
     // Faster than anyone throws is a jump in tracking, not a throw.
     val v = (p1 - p0) * (1 / dt)
     return if (v.length() > MAX_THROW) v * (MAX_THROW / v.length()) else v
+  }
+
+  /** The fastest the hand went towards where the viewer looks, in the moments just past. */
+  private fun peak(id: Int, trail: ArrayDeque<Pair<Float, V3>>, ahead: V3): V3 {
+    // Reaching for something isn't part of the throw that follows.
+    val since = (grabbed[id] ?: 0f) + 0.07f
+    return (1 until trail.size)
+        .filter { trail[it].first > since }
+        .map { velocity(trail, it, 0.07f) }
+        .maxByOrNull { it.dot(ahead) } ?: V3(0f, 0f, 0f)
+  }
+
+  /**
+   * The speed a throw leaves at. People let go late, when the hand already swings down or comes
+   * back, so a swing forwards just before counts rather than that.
+   */
+  private fun throwing(id: Int, trail: ArrayDeque<Pair<Float, V3>>): V3 {
+    val now = velocity(trail)
+    val ahead = ahead() ?: return now
+    val best = peak(id, trail, ahead)
+    val forward = best.dot(ahead)
+    return if (forward > 1f && now.dot(ahead) < forward * 0.8f) best else now
+  }
+
+  /** Whether the hand has swung forwards as if to throw, and is slowing down again. */
+  private fun swung(id: Int, trail: ArrayDeque<Pair<Float, V3>>): Boolean {
+    val ahead = ahead() ?: return false
+    val best = peak(id, trail, ahead).dot(ahead)
+    return best > SWING && velocity(trail, span = 0.05f).dot(ahead) < best * 0.6f
+  }
+
+  /** Turns a throw that is roughly forwards some of the way to where the viewer looks, and helps it get there. */
+  private fun aimed(v: V3, kind: Snack, from: V3): V3 {
+    val look = look?.normalized() ?: return v
+    val ahead = ahead() ?: return v
+    val speed = v.length()
+    val along = V3(v.x, 0f, v.z)
+    if (speed < 1.2f || along.dot(ahead) < along.length() * 0.3f) return v
+    val way = (along.normalized() + ahead).normalized()
+    val aim = asin(look.y.coerceIn(-1f, 1f)) + 8 * DEGREES // Things fall on the way.
+    var rise = max((atan2(v.y, along.length()) + aim) / 2, aim - 12 * DEGREES)
+    var fast = speed * if (kind == Snack.Popcorn) 1.15f else 1.3f
+    // Arms are weaker than cinemas are long: a real throw at the film gets the speed to reach it.
+    val spot = if (kind == Snack.Tomato && speed > REAL_THROW) screen?.hit(from, from + look * 60f)?.point else null
+    if (spot != null) {
+      val far = V3(spot.x - from.x, 0f, spot.z - from.z).length()
+      val high = spot.y - from.y
+      rise = rise.coerceIn(atan2(high, far) + 6 * DEGREES, atan2(high, far) + 25 * DEGREES)
+      val climb = far * sin(rise) / cos(rise) - high
+      val needed = far / cos(rise) * sqrt(-GRAVITY.y / (2 * climb)) * (1 + far * 0.012f) // (The air slows it.)
+      fast = max(fast, min(needed, speed * 4f))
+    }
+    return way * (cos(rise) * fast) + V3(0f, sin(rise) * fast, 0f)
   }
 
   /** Whether a hand at [at] would pick something up if it closed now. */
@@ -513,7 +612,8 @@ class Snacks(private val random: Random = Random(11)) {
     release(id, velocity * (1 / boost))
   }
 
-  private fun release(id: Int, velocity: V3) {
+  /** [aims]: a hand threw it, which gets some help. */
+  private fun release(id: Int, velocity: V3, aims: Boolean = false) {
     gripping.remove(id)
     val thrown = ArrayList<Thrown>()
     for (piece in pieces) if (piece.hand == id) {
@@ -522,7 +622,8 @@ class Snacks(private val random: Random = Random(11)) {
       // A flick sends things further than the hand alone would.
       val boost = if (piece.kind == Snack.Popcorn) 1.1f else 1.25f
       val scatter = if (piece.kind == Snack.Popcorn) velocity.length() * 0.12f else 0f
-      piece.velocity = velocity * boost + V3(spread(scatter), spread(scatter), spread(scatter))
+      val v = if (aims) aimed(velocity * boost, piece.kind, piece.at) else velocity * boost
+      piece.velocity = v + V3(spread(scatter), spread(scatter), spread(scatter))
       piece.spin = V3(spread(500f), spread(500f), spread(500f)) * if (velocity.length() > 1f) 1f else 0.2f
       thrown += Thrown(piece.kind, piece.at, piece.velocity)
     }
@@ -626,10 +727,18 @@ class Snacks(private val random: Random = Random(11)) {
   companion object {
     private val GRAVITY = V3(0f, -9.8f, 0f)
     private const val MAX_THROW = 25f
+    /** How long a hand's way is remembered, how long it must stay open, and may be out of sight, in seconds. */
+    private const val MEMORY = 0.35f
+    private const val OPEN = 0.05f
+    private const val LOST = 0.3f
+    /** A hand that goes this fast forwards, in metres a second, and slows down again has thrown. */
+    private const val SWING = 1.8f
+    /** A throw at least this fast, in metres a second, is meant to go far. */
+    private const val REAL_THROW = 3f
     private const val REACH = 0.13f
     private const val TRAY_REACH = 0.17f
-    /** How much further a bare hand reaches. */
-    private const val BARE = 1.5f
+    /** How much further a bare hand reaches. Only a little: a pinch beside the armrest is for pointing. */
+    private const val BARE = 1.1f
     private const val HANDFUL = 7
     /** Faster than a fall from the armrest, slower than any real throw. */
     private const val SPLAT_SPEED = 4.2f

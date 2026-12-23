@@ -16,4 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "MarqueeVR"
 
-include(":core", ":quest", ":desktop")
+include(":core", ":scene", ":quest", ":desktop", ":xr", ":phone")

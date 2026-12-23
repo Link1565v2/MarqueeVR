@@ -1,9 +1,9 @@
 package app.marqueevr.stormamp
 
 /**
- * Put into each StormAmp page Marquee VR shows (Quest and PC). It tells Marquee VR, through [tell] (a script
+ * Put into each StormAmp page StormLight shows (Quest and PC). It tells StormLight, through [tell] (a script
  * function taking one word), when one of the page's text boxes is in use ("typing" / "done"), and when StormAmp
- * has signed this device out ("signedout"); and types into the text box in use as Marquee VR's keys are pressed,
+ * has signed this device out ("signedout"); and types into the text box in use as StormLight's keys are pressed,
  * as a person typing would (the page hears each change): window.marqueeType(text), marqueeErase(),
  * marqueeEnter().
  */

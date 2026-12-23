@@ -1,0 +1,4 @@
+<!-- Drawn by tools/MakeBrand.java from branding/stormlight-mark.svg. Change that, then run it again. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+  <solid android:color="#1E1D19" />
+</shape>

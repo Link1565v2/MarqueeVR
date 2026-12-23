@@ -1,5 +1,7 @@
 package app.marqueevr.desktop
 
+import app.marqueevr.scene.*
+
 import androidx.compose.ui.input.pointer.PointerEventType
 import app.marqueevr.stormamp.scriptString
 import app.marqueevr.stormamp.stormAmpPageScript
@@ -9,6 +11,8 @@ import java.nio.ByteBuffer
 import kotlin.concurrent.thread
 import me.friwi.jcefmaven.CefAppBuilder
 import me.friwi.jcefmaven.MavenCefAppHandlerAdapter
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.cef.CefApp
 import org.cef.CefClient
 import org.cef.browser.CefBrowser
@@ -31,19 +35,6 @@ import org.cef.misc.StringRef
 import org.cef.network.CefResponse
 import org.cef.network.CefRequest
 import org.lwjgl.system.MemoryUtil
-
-/** What a panel in the scene shows: a Compose screen (UiPanel) or a web page (WebPanel). */
-interface Surface {
-  val width: Int
-  val height: Int
-  var visible: Boolean
-
-  /** Passes the newest picture to the graphics card (the graphics thread). */
-  fun upload(picture: Picture)
-
-  /** [u] and [v] run from 0 to 1, starting at the top left. */
-  fun pointer(type: PointerEventType, u: Float, v: Float, pressed: Boolean, scroll: Float = 0f)
-}
 
 /**
  * Chromium, started the first time a page is wanted, from the jcef folder beside the app (unpacked
@@ -101,15 +92,27 @@ object Chromium {
  * [open] shows one, [close] puts it away and frees Chromium's part for it.
  */
 /**
- * The address Marquee VR answers itself, inside Chromium, to give a page its sign-in (signInAnswer): on StormAmp's
+ * The address StormLight answers itself, inside Chromium, to give a page its sign-in (signInAnswer): on StormAmp's
  * own host, where its cookie belongs (a cookie is for a host on any port), but on another port, where StormAmp's
- * service worker, which takes its own site's requests before Marquee VR can, doesn't reach. Nothing is sent to
+ * service worker, which takes its own site's requests before StormLight can, doesn't reach. Nothing is sent to
  * that port: Chromium never asks it.
  */
 private fun signInAddress(home: String): String {
   val uri = java.net.URI(home)
   val port = if (uri.port == 47998) 47999 else 47998
   return "${uri.scheme}://${uri.host}:$port/__marquee/signin"
+}
+
+/**
+ * Whether [url] is a page of [site] itself: the same scheme, host and port (the usual one where
+ * none is written). The start of the text isn't enough: "https://music.example.com.evil.net/" and
+ * "https://music.example.com@evil.net/" both begin with StormAmp's address and are somewhere else.
+ * An address with a user name or password in it is never the site.
+ */
+private fun onSite(url: String?, site: HttpUrl?): Boolean {
+  val there = url?.toHttpUrlOrNull() ?: return false
+  if (site == null || there.username.isNotEmpty() || there.password.isNotEmpty()) return false
+  return there.scheme == site.scheme && there.host == site.host && there.port == site.port
 }
 
 class WebPanel(
@@ -130,19 +133,31 @@ class WebPanel(
   @Volatile private var browser: PixelBrowser? = null
   @Volatile private var address: String? = null
 
+  /**
+   * Counts every [open] and [close]. A page takes seconds to start, on its own thread: it's kept
+   * only if this still reads what it did when the page was asked for, so a page that was closed
+   * or replaced meanwhile is shut the moment it's made, and there is never more than one.
+   * Changed only while holding [lock], as are [browser], [client] and [address].
+   */
+  @Volatile private var generation = 0
+  private val lock = Any()
+
   /** Shows [url]'s page; links away from [home] (the site itself) aren't followed. Starts Chromium, once. */
   fun open(url: String, home: String) {
-    if (address == url && browser != null) return
-    close()
-    address = url
+    // Already showing, or still starting: asking again must not start a second one.
+    if (synchronized(lock) { address == url }) return
+    val mine = replace(url)
+    val site = home.toHttpUrlOrNull()?.takeIf { it.username.isEmpty() && it.password.isEmpty() }
     thread(name = "chromium", isDaemon = true) {
       val cef = try {
         Chromium.get(data)
       } catch (e: Exception) {
         System.err.println("Chromium didn't start: $e")
+        // Forgotten, so that opening it again tries again.
+        synchronized(lock) { if (generation == mine) address = null }
         return@thread
       }
-      if (address != url) return@thread
+      if (generation != mine) return@thread
       val client = cef.createClient()
       val router = CefMessageRouter.create()
       router.addHandler(
@@ -155,6 +170,8 @@ class WebPanel(
                 persistent: Boolean,
                 callback: CefQueryCallback,
             ): Boolean {
+              // Only StormAmp's own pages are listened to, not a frame from somewhere else.
+              if (!onSite(frame.url, site)) return false
               when (request) {
                 "typing" -> onTyping(true)
                 "done" -> onTyping(false)
@@ -171,7 +188,8 @@ class WebPanel(
       client.addLoadHandler(
           object : CefLoadHandlerAdapter() {
             override fun onLoadEnd(browser: CefBrowser, frame: CefFrame, httpStatusCode: Int) {
-              if (frame.isMain) {
+              // The page script is for StormAmp's own pages only.
+              if (frame.isMain && onSite(frame.url, site)) {
                 browser.executeJavaScript(
                     stormAmpPageScript("(m) => window.cefQuery({ request: m, onSuccess() {}, onFailure() {} })"),
                     frame.url,
@@ -188,7 +206,7 @@ class WebPanel(
                 request: CefRequest,
                 userGesture: Boolean,
                 isRedirect: Boolean,
-            ) = !request.url.startsWith(home) && request.url != signInAddress(home) // (Tidal and the like: not opened here)
+            ) = !onSite(request.url, site) && request.url != signInAddress(home) // (Tidal and the like: not opened here)
 
             override fun getResourceRequestHandler(
                 browser: CefBrowser?,
@@ -206,16 +224,27 @@ class WebPanel(
           })
       // With a sign-in to give it, the page opens through signInAddress, which gives it to Chromium.
       val first = if (Chromium.hasSignIn(home)) signInAddress(home) else url
-      val page = PixelBrowser(client, first, null, width, height, scale, ::paint)
+      val page = PixelBrowser(client, first, null, width, height, scale) { bgra, w, h -> paint(mine, bgra, w, h) }
       page.createImmediately()
       page.setFocus(true)
-      this.client = client
-      browser = page
+      val wanted =
+          synchronized(lock) {
+            if (generation == mine) {
+              this.client = client
+              browser = page
+            }
+            generation == mine
+          }
+      if (!wanted) {
+        // Closed, or another page asked for, while this one was starting.
+        page.close(true)
+        client.dispose()
+      }
     }
   }
 
   /**
-   * Marquee VR's own answer for [home]'s signInAddress (never sent anywhere): on to [url], with StormAmp's
+   * StormLight's own answer for [home]'s signInAddress (never sent anywhere): on to [url], with StormAmp's
    * sign-in as StormAmp itself would set it. Chromium keeps a cookie set this way, but not one set from here
    * through its cookie manager.
    */
@@ -252,20 +281,35 @@ class WebPanel(
       }
 
   fun close() {
-    address = null
-    val page = browser
-    val old = client
-    browser = null
-    client = null
+    replace(null)
+  }
+
+  /**
+   * Puts the page away and notes [next] as the address now wanted (null for none). Returns the
+   * count the next page must still find when it's ready, to be the one that's kept.
+   */
+  private fun replace(next: String?): Int {
+    var page: PixelBrowser? = null
+    var old: CefClient? = null
+    val mine =
+        synchronized(lock) {
+          page = browser
+          old = client
+          browser = null
+          client = null
+          address = next
+          ++generation
+        }
     page?.close(true)
     old?.dispose()
     synchronized(pixels) {
       MemoryUtil.memSet(pixels, 0)
       changed = true
     }
+    return mine
   }
 
-  // ---- Typing (Marquee VR's keys, or the PC's own keyboard) ----
+  // ---- Typing (StormLight's keys, or the PC's own keyboard) ----
 
   fun type(text: String) = run("window.marqueeType(${scriptString(text)})")
 
@@ -279,8 +323,10 @@ class WebPanel(
 
   // ---- Pictures ----
 
-  private fun paint(bgra: ByteBuffer, pictureWidth: Int, pictureHeight: Int) {
+  private fun paint(from: Int, bgra: ByteBuffer, pictureWidth: Int, pictureHeight: Int) {
     synchronized(pixels) {
+      // A page that has been closed or replaced may still be drawing: not onto this panel.
+      if (from != generation) return
       if (pictureWidth == width && pictureHeight == height) {
         MemoryUtil.memCopy(MemoryUtil.memAddress(bgra), MemoryUtil.memAddress(pixels), width * height * 4L)
       } else {
@@ -307,15 +353,15 @@ class WebPanel(
     }
   }
 
-  override fun pointer(type: PointerEventType, u: Float, v: Float, pressed: Boolean, scroll: Float) {
+  override fun pointer(type: PointerKind, u: Float, v: Float, pressed: Boolean, scroll: Float) {
     val page = browser ?: return
     val x = (u * page.viewWidth()).toInt()
     val y = (v * page.viewHeight()).toInt()
     when (type) {
-      PointerEventType.Press -> page.mouse(MouseEvent.MOUSE_PRESSED, x, y, true)
-      PointerEventType.Release -> page.mouse(MouseEvent.MOUSE_RELEASED, x, y, false)
-      PointerEventType.Exit -> page.mouse(MouseEvent.MOUSE_EXITED, x, y, false)
-      PointerEventType.Scroll -> page.wheel(x, y, if (scroll > 0) 1 else -1)
+      PointerKind.Press -> page.mouse(MouseEvent.MOUSE_PRESSED, x, y, true)
+      PointerKind.Release -> page.mouse(MouseEvent.MOUSE_RELEASED, x, y, false)
+      PointerKind.Exit -> page.mouse(MouseEvent.MOUSE_EXITED, x, y, false)
+      PointerKind.Scroll -> page.wheel(x, y, if (scroll > 0) 1 else -1)
       else -> page.mouse(if (pressed) MouseEvent.MOUSE_DRAGGED else MouseEvent.MOUSE_MOVED, x, y, pressed)
     }
   }

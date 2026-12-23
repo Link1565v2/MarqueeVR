@@ -105,6 +105,22 @@ class PartyTest {
     return member
   }
 
+  /** A pose as the app sends it: place, chair, snacks, head, forward, up, then the hands. */
+  private fun pose(hands: Int) =
+      Wire.write(Wire.POSE) {
+        writeByte(0)
+        writeShort(0)
+        writeBoolean(false)
+        repeat(9) { writeFloat(0.5f) }
+        writeByte(hands)
+        repeat(hands) {
+          repeat(3) { writeFloat(0.25f) }
+          writeByte(255)
+        }
+      }
+
+  private val key = app.marqueevr.party.RoomAnnounce.key("the account's token")
+
   @Test
   fun guestsGetInWithTheCodeAndHearEachOther() {
     val host = join("Host", code = "", key = "secret")
@@ -119,11 +135,20 @@ class PartyTest {
     val guestId = joined.readUnsignedByte()
     assertEquals("Guest", joined.readUTF())
 
-    // A pose from the guest reaches the host, with who sent it.
+    // A voice frame from the guest reaches the host, with who sent it.
+    guest.connection.send(Wire.write(Wire.VOICE) { writeInt(42) })
+    val voice = Wire.read(need(host.next(Wire.VOICE)))
+    assertEquals(guestId, voice.readUnsignedByte())
+    assertEquals(42, voice.readInt())
+
+    // A pose cut short would trip up whoever read it, so it goes no further; a whole one does.
     guest.connection.send(Wire.write(Wire.POSE) { writeInt(42) })
-    val pose = Wire.read(need(host.next(Wire.POSE)))
-    assertEquals(guestId, pose.readUnsignedByte())
-    assertEquals(42, pose.readInt())
+    guest.connection.send(pose(hands = 1))
+    val whole = need(host.next(Wire.POSE))
+    assertEquals(pose(hands = 1).size + 1, whole.size)
+    assertTrue(Wire.wellFormed(pose(hands = 2)))
+    assertTrue(!Wire.wellFormed(pose(hands = 2).copyOf(pose(hands = 2).size - 1)))
+    assertTrue(!Wire.wellFormed(Wire.write(Wire.THROW) { writeByte(200) }))
 
     // Leaving is noticed.
     guest.connection.close()
@@ -164,13 +189,18 @@ class PartyTest {
 
   @Test
   fun aPcPassesFriendsOnToTheDeviceThatSaysItIsHosting() {
-    val forwarder = app.marqueevr.party.RoomForwarder(0, { "server-1" })
+    val forwarder = app.marqueevr.party.RoomForwarder(0, { "server-1" }, key = { key })
     // Before anyone hosts, friends are told so.
     val early = join("Early", url = "ws://127.0.0.1:${forwarder.listening}/marquee")
     assertEquals(
         app.marqueevr.party.RoomForwarder.NOBODY_HOSTING, Wire.read(need(early.next(Wire.REJECT))).readUTF())
-    val stranger = app.marqueevr.party.Announcer(relay.port, "someone-elses-server")
-    val announcer = app.marqueevr.party.Announcer(relay.port, "server-1")
+    val stranger = app.marqueevr.party.Announcer(relay.port, "someone-elses-server", key = key)
+    // Something else in the house that knows the server's id, but isn't signed in to the account.
+    val pretender =
+        app.marqueevr.party.Announcer(relay.port + 1, "server-1", key = app.marqueevr.party.RoomAnnounce.key("not the token"))
+    Thread.sleep(2_500)
+    assertNull(forwarder.passingTo)
+    val announcer = app.marqueevr.party.Announcer(relay.port, "server-1", key = key)
     try {
       val until = System.currentTimeMillis() + 6_000
       while (forwarder.passingTo == null && System.currentTimeMillis() < until) Thread.sleep(100)
@@ -183,6 +213,7 @@ class PartyTest {
       Thread.sleep(500)
       assertNull(forwarder.passingTo)
     } finally {
+      pretender.close()
       stranger.close()
       announcer.close()
       forwarder.close()
@@ -191,11 +222,17 @@ class PartyTest {
 
   @Test
   fun anAnnouncementSaysWhereAndWhose() {
-    val heard = need(app.marqueevr.party.RoomAnnounce.decode(app.marqueevr.party.RoomAnnounce.encode(8790, "server-1", true)))
+    val sent = app.marqueevr.party.RoomAnnounce.encode(key, 8790, "server-1", true, from = "192.168.1.20", sent = 7)
+    val heard = need(app.marqueevr.party.RoomAnnounce.decode(key, sent))
     assertEquals(8790, heard.port)
     assertEquals("server-1", heard.machine)
     assertTrue(heard.hosting)
-    assertNull(app.marqueevr.party.RoomAnnounce.decode(ByteArray(12)))
+    assertEquals("192.168.1.20", heard.from)
+    assertEquals(7L, heard.sent)
+    assertNull(app.marqueevr.party.RoomAnnounce.decode(key, ByteArray(12)))
+    // Signed by someone else, or changed on the way: not heard at all.
+    assertNull(app.marqueevr.party.RoomAnnounce.decode(app.marqueevr.party.RoomAnnounce.key("another"), sent))
+    assertNull(app.marqueevr.party.RoomAnnounce.decode(key, sent.clone().also { it[6] = (it[6] + 1).toByte() }))
   }
 
   @Test
@@ -265,18 +302,116 @@ class PartyTest {
   }
 
   @Test
-  fun guessingCodesLocksStrangersOutButNotTheHost() {
+  fun guessingCodesIsSlowedWithoutLockingFriendsOut() {
     repeat(20) { i ->
       val stranger = join("Stranger", code = "NOPE%02d".format(i))
       need(stranger.next(Wire.REJECT))
     }
-    // Even the right code waits now, so nobody can guess their way through.
+    // Each further wrong code now waits, so nobody can guess their way through...
+    val began = System.currentTimeMillis()
+    val guesser = join("Stranger", code = "NOPE99")
+    need(guesser.next(Wire.REJECT, seconds = 8))
+    assertTrue(System.currentTimeMillis() - began >= 2_500)
+    // ...while the right code, and the host, get straight in.
     val friend = join("Friend")
-    assertEquals(
-        "Too many wrong codes were tried. Wait a minute and try again.",
-        Wire.read(need(friend.next(Wire.REJECT))).readUTF())
+    need(friend.next(Wire.WELCOME))
     val host = join("Host", code = "", key = "secret")
     need(host.next(Wire.WELCOME))
+  }
+
+  @Test
+  fun theServersOwnAccountProvesItselfWithoutSendingItsToken() {
+    val house = Relay(0, "ABC234", "secret", machine = "server-1", verify = { Relay.Verdict(false) }, ownToken = { "owner" })
+    val there = "ws://127.0.0.1:${house.port}/marquee"
+    fun owner(token: String): Member {
+      val member = Member(LinkedBlockingQueue(), LinkedBlockingQueue())
+      val hello = Wire.write(Wire.HELLO) {
+        writeInt(Wire.VERSION)
+        writeUTF("ABC234")
+        writeUTF("")
+        writeUTF("Owner")
+      }
+      member.connection =
+          RoomConnection(
+              client, there, hello,
+              {
+                member.inbox.add(it)
+                if (it[0].toInt() == Wire.NEED_PLEX) {
+                  val input = Wire.read(it)
+                  assertEquals("server-1", input.readUTF())
+                  val nonce = ByteArray(Wire.NONCE).also(input::readFully)
+                  member.connection.send(Wire.write(Wire.PROOF) { write(Wire.proof(token, nonce, "ABC234")) })
+                }
+              },
+              { member.closed.add(it ?: "closed") },
+          )
+      opened += member.connection
+      return member
+    }
+    try {
+      need(owner("owner").next(Wire.WELCOME))
+      val other = owner("someone else's")
+      assertEquals(Relay.OWNER_ELSEWHERE, Wire.read(need(other.next(Wire.REJECT))).readUTF())
+    } finally {
+      house.close()
+    }
+  }
+
+  @Test
+  fun theHostsSayDoesNotPassToWhoeverComesNext() {
+    val host = join("Host", code = "", key = "secret")
+    need(host.next(Wire.WELCOME))
+    val guest = join("Guest")
+    need(guest.next(Wire.WELCOME))
+    host.connection.close()
+    need(guest.next(Wire.LEFT))
+    // The next to arrive gets the host's old number, but not the host's say over what is watched.
+    val next = join("Next")
+    need(next.next(Wire.WELCOME))
+    next.connection.send(Wire.write(Wire.WATCH) {
+      writeUTF("server-1"); writeUTF("Server"); writeUTF("5"); writeUTF("Film")
+      writeLong(0); writeLong(0); writeBoolean(true)
+    })
+    assertNull(guest.next(Wire.WATCH, seconds = 1))
+  }
+
+  @Test
+  fun aWebPageCannotComeIn() {
+    java.net.Socket("127.0.0.1", relay.port).use { socket ->
+      socket.soTimeout = 5_000
+      socket.getOutputStream().write(
+          ("GET /marquee HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n" +
+                  "Origin: https://example.com\r\n\r\n")
+              .toByteArray())
+      assertTrue(socket.getInputStream().bufferedReader().readLine().startsWith("HTTP/1.1 200"))
+    }
+  }
+
+  @Test
+  fun aConnectionOfPingsAndNothingElseIsLetGo() {
+    java.net.Socket("127.0.0.1", relay.port).use { socket ->
+      socket.soTimeout = 5_000
+      socket.getOutputStream().write(
+          ("GET /marquee HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+              .toByteArray())
+      val input = socket.getInputStream()
+      // Past the answer to the handshake.
+      var last = ""
+      while (!last.endsWith("\r\n\r\n")) last = (last + input.read().toChar()).takeLast(4)
+      // Empty pings (unmasked: the room doesn't mind), far more than any app sends with no message.
+      val ping = byteArrayOf(0x89.toByte(), 0)
+      val closed = runCatching {
+        repeat(200) {
+          socket.getOutputStream().write(ping)
+          socket.getOutputStream().flush()
+        }
+        while (input.read() >= 0) Unit
+      }
+      // Closed by the room (the end of the stream, or a reset), not left open until this test gave up.
+      assertTrue(closed.exceptionOrNull() !is java.net.SocketTimeoutException)
+    }
   }
 
   @Test
@@ -296,9 +431,14 @@ class PartyTest {
     need(host.next(Wire.WELCOME))
     val guest = join("Guest")
     need(guest.next(Wire.WELCOME))
-    guest.connection.send(Wire.write(Wire.WATCH) { writeUTF("guest's film") })
+    fun watch(film: String) =
+        Wire.write(Wire.WATCH) {
+          writeUTF(film); writeUTF("Server"); writeUTF("5"); writeUTF("Film")
+          writeLong(0); writeLong(0); writeBoolean(true)
+        }
+    guest.connection.send(watch("guest's film"))
     assertNull(host.next(Wire.WATCH, seconds = 1))
-    host.connection.send(Wire.write(Wire.WATCH) { writeUTF("host's film") })
+    host.connection.send(watch("host's film"))
     host.connection.send(Wire.write(Wire.PLACE) { writeByte(3) })
     need(guest.next(Wire.WATCH))
 
@@ -321,7 +461,7 @@ class PartyTest {
   @Test
   fun aBrowserVisitGetsAPageNotAnError() {
     val page = URL("http://127.0.0.1:${relay.port}/marquee").readText()
-    assertTrue(page.startsWith("Marquee VR room"))
+    assertTrue(page.startsWith("StormLight room"))
   }
 
   @Test

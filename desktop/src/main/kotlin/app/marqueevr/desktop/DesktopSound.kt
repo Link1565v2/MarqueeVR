@@ -20,14 +20,27 @@ class DesktopSound(private val store: Store, private val player: MpvPlayer, priv
       MutableStateFlow(SoundState(speaker = store.get(KEY_SPEAKER), microphone = store.get(KEY_MICROPHONE)))
   override val state: StateFlow<SoundState> = _state.asStateFlow()
   private var playerDevice: String? = "unset"
+  @Volatile private var closed = false
 
-  init {
-    thread(name = "sound devices", isDaemon = true) {
-      while (true) {
-        runCatching { refresh() }
-        Thread.sleep(5000)
+  private val watcher =
+      thread(name = "sound devices", isDaemon = true) {
+        while (!closed) {
+          runCatching { refresh() }
+          try {
+            Thread.sleep(5000)
+          } catch (_: InterruptedException) {
+            break
+          }
+        }
       }
-    }
+
+  /**
+   * Stops looking for devices, before the player is closed: once this returns nothing here touches
+   * the player again (a look under way is waited for, as it holds the same lock).
+   */
+  fun close() {
+    synchronized(this) { closed = true }
+    watcher.interrupt()
   }
 
   /** Whether a headset is in use. */
@@ -37,20 +50,23 @@ class DesktopSound(private val store: Store, private val player: MpvPlayer, priv
       thread(isDaemon = true) { refresh() }
     }
 
+  // The choice is put into the state under refresh's own lock: outside it, a refresh on the
+  // devices thread could write back the state it read a moment before, without the choice.
   override fun setSpeaker(name: String?) {
     store.set(KEY_SPEAKER, name)
-    _state.value = _state.value.copy(speaker = name)
+    synchronized(this) { _state.value = _state.value.copy(speaker = name) }
     refresh()
   }
 
   override fun setMicrophone(name: String?) {
     store.set(KEY_MICROPHONE, name)
-    _state.value = _state.value.copy(microphone = name)
+    synchronized(this) { _state.value = _state.value.copy(microphone = name) }
     refresh()
   }
 
   @Synchronized
   override fun refresh() {
+    if (closed) return
     val mixers = AudioSystem.getMixerInfo().filter { it.description.startsWith("Direct Audio Device") }
     val speakers = mixers.filter { it.description.endsWith("Playback") && it.name != "Primary Sound Driver" }.map(Mixer.Info::getName)
     val microphones = mixers.filter { it.description.endsWith("Capture") && it.name != "Primary Sound Capture Driver" }.map(Mixer.Info::getName)

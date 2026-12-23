@@ -27,6 +27,21 @@ import app.marqueevr.party.Together
 fun InviteBanner(together: Together, modifier: Modifier = Modifier) {
   val state by together.state.collectAsState()
   val invite = state.invite ?: return
+  if (LocalNarrow.current) {
+    // A phone held upright: the words, then the two buttons under them.
+    Column(
+        modifier.fillMaxWidth().clip(PanelShape).background(Palette.Background).border(2.dp, Palette.Bulb, PanelShape).padding(16.dp, 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Label("${invite.host.ifBlank { "A friend" }} invited you to watch together", size = 18, weight = FontWeight.SemiBold, lines = 2)
+      Label(roomLine(invite), color = Palette.Muted, size = 15, lines = 2)
+      Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Pill("Join", selected = true) { together.acceptInvite() }
+        Pill("Not now") { together.dismissInvite() }
+      }
+    }
+    return
+  }
   Row(
       modifier
           .fillMaxWidth()

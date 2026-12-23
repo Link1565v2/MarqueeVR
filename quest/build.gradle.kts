@@ -22,6 +22,10 @@ android {
   }
 
   buildTypes {
+    debug {
+      // Its own id, so a debug build (with its test screen) installs beside the real app, not over it.
+      applicationIdSuffix = ".debug"
+    }
     release {
       isMinifyEnabled = false
       // Signed with the local debug key so the APK can be sideloaded straight away.

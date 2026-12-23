@@ -1,6 +1,8 @@
 package app.marqueevr
 
+import app.marqueevr.cinema.BarHide
 import app.marqueevr.cinema.CinemaSettings
+import app.marqueevr.cinema.PadMap
 import app.marqueevr.cinema.Environment
 import app.marqueevr.cinema.ScreenMemory
 import app.marqueevr.cinema.Seat
@@ -208,6 +210,35 @@ class AppModel(
   /** The menus' colour, as #rrggbb, or null for Plex orange. Each device's own. */
   val accent: StateFlow<String?> = _accent.asStateFlow()
 
+  private val _barHide = MutableStateFlow(BarHide.parse(store.get(KEY_BAR_HIDE)))
+  /** Whether and when the player bar puts itself away. */
+  val barHide: StateFlow<BarHide> = _barHide.asStateFlow()
+
+  private val _handsLocked = MutableStateFlow(false)
+  /** True while bare hands' gestures are switched off, until the app is next started. */
+  val handsLocked: StateFlow<Boolean> = _handsLocked.asStateFlow()
+
+  fun setHandsLocked(locked: Boolean) {
+    _handsLocked.value = locked
+  }
+
+  private val _sharpFilm = MutableStateFlow(store.get(KEY_SHARP_FILM) != "false")
+  /** Whether the headset may show the film on a layer of its own (the OpenXR version). */
+  val sharpFilm: StateFlow<Boolean> = _sharpFilm.asStateFlow()
+
+  private val _plainFilm = MutableStateFlow(store.get(KEY_PLAIN_FILM) == "true")
+  /**
+   * Whether a film shows as a plain picture filling the window or the phone's screen, with no cinema
+   * around it (see [app.marqueevr.cinema.PlainView]). Only versions with a flat screen offer it.
+   */
+  val plainFilm: StateFlow<Boolean> = _plainFilm.asStateFlow()
+
+  private val _pads = MutableStateFlow(PadMap.parse(store.get(KEY_PADS)))
+  /** What the controllers' buttons do. */
+  val pads: StateFlow<PadMap> = _pads.asStateFlow()
+
+  // (read by a room's own threads as well as the main one)
+  @Volatile
   var server: PlexServer? = null
     private set
 
@@ -222,6 +253,11 @@ class AppModel(
   private var playJob: Job? = null
   private var reportJob: Job? = null
   private var saveJob: Job? = null
+  private val signOutHooks = ArrayList<() -> Unit>()
+
+  /** How many times a dropped connection has been answered by starting the film again where it was. */
+  private var networkRetries = 0
+  private var networkRetryAtMs = 0L
 
   fun start() {
     player.setBoost(boost.value)
@@ -253,8 +289,19 @@ class AppModel(
     }
   }
 
+  /**
+   * Has [hook] run whenever the viewer signs out, while the sign-in is still there to use: for whatever else
+   * was signed in with it or belongs to this person (StormAmp, a room).
+   */
+  fun onSignOut(hook: () -> Unit) {
+    signOutHooks += hook
+  }
+
   fun signOut() {
-    closePlayer()
+    // One that fails mustn't keep the rest, or the sign-out itself, from happening.
+    signOutHooks.forEach { runCatching(it) }
+    // Closed outright, not through a room: a room may choose to keep the film open, and it's ending here.
+    followClose()
     listOf(signInJob, routeJob, gridJob, searchJob).forEach { it?.cancel() }
     store.set(KEY_TOKEN, null)
     store.set(KEY_SERVER, null)
@@ -442,6 +489,7 @@ class AppModel(
   ) {
     val server = server ?: return
     playJob?.cancel()
+    if (_playing.value?.item?.ratingKey != item.ratingKey) networkRetries = 0
     endSession(continuing = true)
     _playing.value =
         PlayingState(item = item, positionMs = startMs, format = keepFormat ?: VideoFormat())
@@ -462,10 +510,21 @@ class AppModel(
             )
         player.load(plan)
         startReporting(plan)
-        val next = if (full.type == "episode") server.nextEpisode(full) else null
+        // The film is playing by now: not finding what comes after it mustn't mark it as failed.
+        val next =
+            try {
+              if (full.type == "episode") server.nextEpisode(full) else null
+            } catch (_: IOException) {
+              null
+            } catch (_: IllegalArgumentException) {
+              null
+            }
         _playing.update { it?.copy(next = next) }
       } catch (e: IOException) {
         _playing.update { it?.copy(error = e.userMessage(), buffering = false) }
+      } catch (_: IllegalArgumentException) {
+        // (something in the server's reply that nothing could be made of)
+        _playing.update { it?.copy(error = "The Plex server sent something this app can't play.", buffering = false) }
       }
     }
   }
@@ -476,11 +535,17 @@ class AppModel(
       var ticks = 0
       while (true) {
         _playing.update {
-          it?.copy(
-              positionMs = player.positionMs,
-              durationMs = player.durationMs.takeIf { ms -> ms > 0 } ?: it.durationMs,
-          )
+          // Once it has failed the player may have nothing loaded and say 0: the place it reached is kept,
+          // for "Try again" and for what the server is told.
+          if (it == null || it.error != null) it
+          else
+              it.copy(
+                  positionMs = player.positionMs,
+                  durationMs = player.durationMs.takeIf { ms -> ms > 0 } ?: it.durationMs,
+              )
         }
+        // Playing on well past where a dropped connection was retried: the next drop gets its own retry.
+        if (networkRetries > 0 && player.positionMs > networkRetryAtMs + RETRY_PROVEN_MS) networkRetries = 0
         if (ticks % REPORT_TICKS == 0) launch { report(plan) }
         ticks++
         delay(TICK_MS)
@@ -503,6 +568,10 @@ class AppModel(
       val ended =
           server.timeline(plan.item, timeline, state.positionMs, state.durationMs, plan.session)
       if (ended != null) {
+        // (an answer about a film since replaced says nothing about this one)
+        if (_playing.value?.plan !== plan) return
+        // The player is about to be emptied, so nothing more is read from it: the position stays where it was.
+        reportJob?.cancel()
         player.stop()
         _playing.update { it?.copy(error = ended, playing = false, buffering = false) }
       }
@@ -617,6 +686,8 @@ class AppModel(
         }
       } catch (e: IOException) {
         _playing.value = null
+      } catch (_: IllegalArgumentException) {
+        _playing.value = null
       }
     }
   }
@@ -648,6 +719,21 @@ class AppModel(
     val token = store.get(KEY_TOKEN) ?: return null
     return try {
       account.servers(token).find { it.clientIdentifier == machineId }?.accessToken
+    } catch (_: IOException) {
+      null
+    }
+  }
+
+  /**
+   * This account's token for the server with id [machineId], and whether the account owns that
+   * server; null when the server isn't shared with this account. The owner's token is good for
+   * everything the account can do, so it is never handed to anyone: see [app.marqueevr.party.Wire.PROOF].
+   */
+  suspend fun serverAccess(machineId: String): Pair<String, Boolean>? {
+    val token = store.get(KEY_TOKEN) ?: return null
+    return try {
+      val resource = account.servers(token).find { it.clientIdentifier == machineId } ?: return null
+      (resource.accessToken ?: token.takeIf { resource.owned })?.let { it to resource.owned }
     } catch (_: IOException) {
       null
     }
@@ -744,6 +830,26 @@ class AppModel(
     store.set(KEY_ACCENT, colour)
   }
 
+  fun setBarHide(new: BarHide) {
+    _barHide.value = new
+    store.set(KEY_BAR_HIDE, "$new")
+  }
+
+  fun setSharpFilm(on: Boolean) {
+    _sharpFilm.value = on
+    store.set(KEY_SHARP_FILM, "$on")
+  }
+
+  fun setPlainFilm(on: Boolean) {
+    _plainFilm.value = on
+    store.set(KEY_PLAIN_FILM, "$on")
+  }
+
+  fun setPads(new: PadMap) {
+    _pads.value = new
+    store.set(KEY_PADS, "$new")
+  }
+
   fun setBoost(boost: VolumeBoost) {
     _boost.value = boost
     store.set(KEY_BOOST, boost.name)
@@ -767,7 +873,10 @@ class AppModel(
     )
   }
 
-  fun retry() = restart()
+  fun retry() {
+    networkRetries = 0
+    restart()
+  }
 
   fun setFormat(format: VideoFormat) = _playing.update { it?.copy(format = format) }
 
@@ -821,11 +930,23 @@ class AppModel(
     if (next != null) play(next, fromStart = true) else closePlayer()
   }
 
-  fun onPlayerError(message: String) {
-    val plan = _playing.value?.plan ?: return
-    // A file that should have played but didn't gets a second chance through the server.
-    if (plan.conversion == null) restart(forceConversion = true)
-    else _playing.update { it?.copy(error = message, buffering = false) }
+  /** [network] is true when it was the connection that failed, not the file or the playing of it. */
+  fun onPlayerError(message: String, network: Boolean = false) {
+    val state = _playing.value ?: return
+    val plan = state.plan ?: return
+    when {
+      plan.conversion != null -> _playing.update { it?.copy(error = message, buffering = false) }
+      // A dropped connection says nothing against the file, so it's started again as it was, where it was,
+      // once; converting it would cost the server work and the picture quality for the rest of the film.
+      network ->
+          if (networkRetries == 0) {
+            networkRetries = 1
+            networkRetryAtMs = state.positionMs
+            restart()
+          } else _playing.update { it?.copy(error = message, buffering = false) }
+      // A file that should have played but didn't gets a second chance through the server.
+      else -> restart(forceConversion = true)
+    }
   }
 
   // ---- Helpers ----
@@ -891,6 +1012,10 @@ class AppModel(
     private const val KEY_SCREENS = "screens"
     private const val KEY_QUALITY = "quality"
     private const val KEY_ACCENT = "menu_colour"
+    private const val KEY_BAR_HIDE = "player_bar_hides"
+    private const val KEY_SHARP_FILM = "film_on_own_layer"
+    private const val KEY_PADS = "controller_buttons"
+    private const val KEY_PLAIN_FILM = "just_the_film"
     private const val KEY_LIBRARIES = "libraries_"
     private val HEX = Regex("#[0-9a-f]{6}")
 
@@ -901,5 +1026,6 @@ class AppModel(
     private const val PAGE_SIZE = 60
     private const val TICK_MS = 500L
     private const val REPORT_TICKS = 20 // every 10 seconds
+    private const val RETRY_PROVEN_MS = 10_000L
   }
 }

@@ -1,6 +1,7 @@
 package app.marqueevr.desktop
 
 import app.marqueevr.party.Relay
+import app.marqueevr.party.RoomAnnounce
 import app.marqueevr.party.RoomForwarder
 import app.marqueevr.party.Together
 import java.awt.CheckboxMenuItem
@@ -23,9 +24,9 @@ import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
 /**
- * Marquee VR on a PC lives by the clock: MarqueeVR.exe starts this. Its menu opens the cinema, and
+ * Marquee VR on a PC lives by the clock: StormLight.exe starts this. Its menu opens the cinema, and
  * while it runs it passes friends on to whichever device in the house hosts a room, so nginx or the
- * router can always point at this PC. Starting MarqueeVR.exe again just opens the cinema.
+ * router can always point at this PC. Starting StormLight.exe again just opens the cinema.
  */
 fun main(args: Array<String>) {
   val options = Options(args)
@@ -43,6 +44,8 @@ fun main(args: Array<String>) {
 private class Tray(private val options: Options) {
   @Volatile private var forwarder: RoomForwarder? = null
   @Volatile private var machine: String? = null
+  /** What announcements in the house must be signed with, from the cinema's Plex sign-in. */
+  @Volatile private var announceKey: ByteArray? = null
   @Volatile private var cinema: Process? = null
   private val status = MenuItem("Starting…").apply { isEnabled = false }
   private var icon: TrayIcon? = null
@@ -66,7 +69,7 @@ private class Tray(private val options: Options) {
   fun run() {
     if (SystemTray.isSupported()) {
       val menu = PopupMenu()
-      menu.add(MenuItem("Open Marquee VR").apply {
+      menu.add(MenuItem("Open StormLight").apply {
         font = Font(Font.DIALOG, Font.BOLD, 12)
         addActionListener { open() }
       })
@@ -77,8 +80,9 @@ private class Tray(private val options: Options) {
         addItemListener { useHeadset = state }
       })
       menu.add(CheckboxMenuItem("Start with Windows", Startup.on).apply { addItemListener { Startup.set(state) } })
-      menu.add(MenuItem("Quit Marquee VR").apply { addActionListener { quit() } })
-      icon = TrayIcon(drawIcon(), "Marquee VR", menu).apply {
+      menu.add(MenuItem("Quit StormLight").apply { addActionListener { quit() } })
+      val traySize = SystemTray.getSystemTray().trayIconSize.width
+      icon = TrayIcon(Brand.icon(traySize) ?: drawIcon(), "StormLight", menu).apply {
         isImageAutoSize = true
         addActionListener { open() } // A double-click on the icon.
       }
@@ -90,11 +94,14 @@ private class Tray(private val options: Options) {
     if (options.open) open()
     while (true) {
       // The Plex server is whatever the cinema last connected to.
-      machine = runCatching { FileStore(options.data).get(Together.KEY_SERVER) }.getOrNull()
+      val settings = runCatching { FileStore(options.data) }.getOrNull()
+      machine = runCatching { settings?.get(Together.KEY_SERVER) }.getOrNull()
+      announceKey = runCatching { settings?.get(Together.KEY_ACCOUNT) }.getOrNull()?.let(RoomAnnounce::key)
       if (forwarder == null) {
         forwarder =
             try {
-              RoomForwarder(Relay.DEFAULT_PORT, { machine })
+              // Announcements are signed by this Plex account's devices; the cinema's settings have the key's source.
+              RoomForwarder(Relay.DEFAULT_PORT, { machine }, key = { announceKey })
             } catch (e: IOException) {
               null
             }
@@ -102,14 +109,14 @@ private class Tray(private val options: Options) {
       show(
           when {
             forwarder == null -> "Rooms: port ${Relay.DEFAULT_PORT} is in use by another program"
-            machine == null -> "Rooms: open Marquee VR once and sign in to Plex"
+            machine == null -> "Rooms: open StormLight once and sign in to Plex"
             else -> forwarder?.passingTo?.let { "Rooms: passing friends on to $it" } ?: "Rooms: nobody is hosting"
           })
       Thread.sleep(2_000)
     }
   }
 
-  /** Hears a second start of MarqueeVR.exe, which asks for the cinema. */
+  /** Hears a second start of StormLight.exe, which asks for the cinema. */
   private fun listen() {
     val server =
         try {
@@ -142,7 +149,7 @@ private class Tray(private val options: Options) {
   }
 
   /**
-   * Opens the cinema from the menu, the icon or a shortcut. Where Marquee VR is a game in Steam,
+   * Opens the cinema from the menu, the icon or a shortcut. Where StormLight is a game in Steam,
    * Steam is running and the headset is in use, Steam starts it, so Steam knows it's running; if
    * Steam doesn't, the cinema opens anyway.
    */
@@ -173,7 +180,7 @@ private class Tray(private val options: Options) {
         try {
           ProcessBuilder(command).directory(File(System.getProperty("user.dir"))).start()
         } catch (e: IOException) {
-          icon?.displayMessage("Marquee VR", "The cinema couldn't start: ${e.message}", TrayIcon.MessageType.ERROR)
+          icon?.displayMessage("StormLight", "The cinema couldn't start: ${e.message}", TrayIcon.MessageType.ERROR)
           null
         }
     return cinema
@@ -186,7 +193,7 @@ private class Tray(private val options: Options) {
     shown = text
     println(text)
     status.label = text
-    icon?.toolTip = "Marquee VR\n$text"
+    icon?.toolTip = "StormLight\n$text"
   }
 
   private fun quit() {
@@ -283,7 +290,7 @@ private object Startup {
   private const val KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
   private const val NAME = "Marquee VR"
 
-  /** MarqueeVR.exe, which says where it is when it starts the tray. */
+  /** StormLight.exe, which says where it is when it starts the tray. */
   private val exe: String? = System.getProperty("marquee.exe")
 
   val on: Boolean
@@ -309,9 +316,9 @@ private object Startup {
       }
 }
 
-/** Marquee VR as a game in Steam's library, as the setup adds it. */
+/** StormLight as a game in Steam's library, as the setup adds it. */
 private object SteamGame {
-  private const val TITLE = "Marquee VR"
+  private const val TITLE = "StormLight"
 
   /** Asks Steam to start the game, if it's in the library and Steam is running. */
   fun launch(): Boolean {

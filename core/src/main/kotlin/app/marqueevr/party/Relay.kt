@@ -30,9 +30,30 @@ class Relay(
     private val verify: ((String) -> Verdict)? = null,
     /** Listens on this address only, or on every adapter when null. */
     bindAddress: String? = null,
+    /**
+     * The host's own token for its Plex server. Another device signed in to the same Plex account
+     * proves it knows this instead of sending it ([Wire.PROOF]). Null when there's none to check by.
+     */
+    private val ownToken: (() -> String?)? = null,
 ) : Closeable {
   /** What the host's Plex server said about a token: good or not, and whose it is when known. */
-  data class Verdict(val ok: Boolean, val name: String? = null)
+  data class Verdict(val ok: Boolean, val name: String? = null, val reason: String? = null)
+
+  /** One connection, admitted or not, and when it is given up on unless it has moved on by then. */
+  private class Conn(val socket: Socket, @Volatile var until: Long)
+
+  /** Things that happened lately, to slow down whoever keeps doing them. */
+  private class Recent(private val many: Int, private val clock: () -> Long) {
+    private val times = ArrayDeque<Long>()
+
+    fun add() = synchronized(times) { times.addLast(clock()) }
+
+    fun many(): Boolean = synchronized(times) {
+      val now = clock()
+      while (times.isNotEmpty() && now - times.first() > 60_000) times.removeFirst()
+      times.size >= many
+    }
+  }
 
   /** A friend's app checking in from outside the room, to see what's on and hear invites. */
   private class Watcher(val name: String, val socket: ServerWebSocket) {
@@ -40,13 +61,16 @@ class Relay(
     @Volatile var open = true
   }
 
-  private class Member(val id: Int, val name: String, val colour: Int, val socket: ServerWebSocket) {
+  private class Member(
+      val id: Int, val name: String, val colour: Int, val socket: ServerWebSocket, val isHost: Boolean,
+  ) {
     val outbox = ArrayBlockingQueue<ByteArray>(OUTBOX)
     @Volatile var open = true
     // What it has sent in the current second, to catch a member flooding the room.
     var second = 0L
     var messages = 0
     var bytes = 0
+    var places = 0
   }
 
   private val server = ServerSocket().apply {
@@ -63,8 +87,17 @@ class Relay(
   private var invited = emptySet<String>()
   private var shownTitle = ""
   private val connections = AtomicInteger()
-  /** When recent wrong codes were tried, from anyone: guessing is slowed for the whole room. */
-  private val wrongCodes = ArrayDeque<Long>()
+  /** Every connection there is, so none outstays its welcome and all end with the room. */
+  private val open = java.util.concurrent.ConcurrentHashMap.newKeySet<Conn>()
+  private val random = java.security.SecureRandom()
+  /**
+   * Recent wrong codes and failed Plex checks, from anyone. Friends arrive through nginx or a PC
+   * that passes them on, so they can't be told apart by address: once there have been many, each
+   * further wrong try is made to wait instead, which makes guessing hopeless and still lets the
+   * right code straight in.
+   */
+  private val wrongCodes = Recent(MAX_WRONG_CODES, clock)
+  private val failedChecks = Recent(MAX_FAILED_CHECKS, clock)
 
   /** The port it listens on, which is the one asked for unless that was 0. */
   val port: Int = server.localPort
@@ -84,6 +117,19 @@ class Relay(
         }
       }
     }
+    // A connection that dawdles (a hello that never comes, pings and nothing else, a reply it never
+    // reads) is closed when its time is up, whatever its thread is waiting on.
+    thread(name = "Marquee room watch", isDaemon = true) {
+      while (!closed) {
+        val now = System.nanoTime()
+        for (conn in open) if (now - conn.until > 0) runCatching { conn.socket.close() }
+        try { Thread.sleep(1_000) } catch (_: InterruptedException) { break }
+      }
+    }
+  }
+
+  private fun Conn.allow(seconds: Int) {
+    until = System.nanoTime() + seconds * 1_000_000_000L
   }
 
   val memberCount
@@ -91,36 +137,41 @@ class Relay(
 
   private fun serve(socket: Socket) {
     var member: Member? = null
+    val conn = Conn(socket, 0).apply { allow(HELLO_SECONDS) }
+    open += conn
     try {
       socket.tcpNoDelay = true
       // Someone who connects and says nothing is let go.
       socket.soTimeout = 10_000
       val ws = ServerWebSocket.accept(socket) ?: return socket.close()
       val hello = ws.read() ?: return ws.close()
-      if (hello.isNotEmpty() && hello[0].toInt() == Wire.LOOK) return look(socket, ws, hello)
+      if (hello.isNotEmpty() && hello[0].toInt() == Wire.LOOK) return look(conn, ws, hello)
       if (hello.isEmpty() || hello[0].toInt() != Wire.HELLO) return ws.close()
       val (version, code, key, name) =
           Wire.read(hello).run { listOf(readInt().toString(), readUTF(), readUTF(), readUTF()) }
       val isHost = same(key, hostKey)
       val reason =
           when {
-            version.toInt() != Wire.VERSION -> "The host has a different version of Marquee VR."
-            !isHost && guessing() -> "Too many wrong codes were tried. Wait a minute and try again."
+            version.toInt() != Wire.VERSION -> "The host has a different version of StormLight."
             !isHost && !same(code.trim().uppercase(), this.code) -> {
-              wrong()
+              // After many wrong codes each further one waits, so nobody can guess their way in.
+              if (wrongCodes.many()) Thread.sleep(SLOW_MS)
+              wrongCodes.add()
               "That room code isn't right."
             }
-            memberCount >= MAX_MEMBERS -> "The room is full."
+            memberCount >= MAX_MEMBERS -> FULL
             else -> null
           }
       if (reason != null) return reject(ws, reason)
-      val verdict = if (!isHost && verify != null) onServer(socket, ws, verify) else Verdict(true)
-      if (!verdict.ok) return reject(ws, NOT_ON_SERVER)
+      val verdict = if (!isHost && verify != null) onServer(conn, ws, verify, this.code) else Verdict(true)
+      if (!verdict.ok) return reject(ws, verdict.reason ?: NOT_ON_SERVER)
       // The name Plex gives them, when the host's Plex knows it, so nobody can pose as someone else.
-      member = admit(ws, (verdict.name ?: name).take(24).ifBlank { "Guest" }, isHost)
+      // (Others may have come in while Plex was asked, so the room can be full by now.)
+      member = admit(ws, (verdict.name ?: name).take(24).ifBlank { "Guest" }, isHost) ?: return reject(ws, FULL)
       // Clients ping every couple of seconds; silence for longer than this means they've gone.
       socket.soTimeout = 20_000
       while (!closed) {
+        conn.allow(IDLE_SECONDS)
         val message = ws.read() ?: break
         if (message.isEmpty()) continue
         if (flooding(member, message.size)) break
@@ -129,7 +180,10 @@ class Relay(
     } catch (_: SocketTimeoutException) {
     } catch (_: IOException) {
     } catch (_: InterruptedException) {
+    } catch (_: RuntimeException) {
+      // Nothing a stranger sends may take the host's app down with it: they are just let go.
     } finally {
+      open -= conn
       member?.let { leave(it) }
       runCatching { socket.close() }
     }
@@ -145,18 +199,38 @@ class Relay(
    * Asks a guest to prove they can use the host's Plex server, and checks their answer with the
    * server itself. The token is used for that one check and kept nowhere.
    */
-  private fun onServer(socket: Socket, ws: ServerWebSocket, verify: (String) -> Verdict): Verdict {
+  private fun onServer(conn: Conn, ws: ServerWebSocket, verify: (String) -> Verdict, code: String): Verdict {
     val no = Verdict(false)
-    ws.send(Wire.write(Wire.NEED_PLEX) { writeUTF(machine) })
-    socket.soTimeout = 20_000 // Their app asks plex.tv first.
+    val nonce = ByteArray(Wire.NONCE).also(random::nextBytes)
+    ws.send(Wire.write(Wire.NEED_PLEX) {
+      writeUTF(machine)
+      write(nonce)
+    })
+    conn.socket.soTimeout = 20_000 // Their app asks plex.tv first.
+    conn.allow(CHECK_SECONDS)
     val until = clock() + 20_000
     while (clock() < until) {
       val message = ws.read() ?: return no
       if (message.isEmpty() || message[0].toInt() == Wire.PING) continue
-      if (message[0].toInt() != Wire.PLEX) return no
-      val token = Wire.read(message).readUTF()
-      if (token.isBlank()) return no
-      return runCatching { verify(token) }.getOrDefault(no)
+      // Many failed checks lately: each further one waits, so the host's Plex server isn't pestered.
+      if (failedChecks.many()) Thread.sleep(SLOW_MS)
+      val verdict =
+          when (message[0].toInt()) {
+            Wire.PLEX -> {
+              val token = Wire.read(message).readUTF()
+              if (token.isBlank()) no else runCatching { verify(token) }.getOrDefault(no)
+            }
+            // The host's own account on another device: it shows it knows the token, without sending it.
+            Wire.PROOF -> {
+              val mine = ownToken?.invoke()
+              val shown = message.copyOfRange(1, message.size)
+              if (mine != null && java.security.MessageDigest.isEqual(shown, Wire.proof(mine, nonce, code))) Verdict(true)
+              else Verdict(false, reason = OWNER_ELSEWHERE)
+            }
+            else -> no
+          }
+      if (!verdict.ok) failedChecks.add()
+      return verdict
     }
     return no
   }
@@ -167,17 +241,23 @@ class Relay(
    * A friend's app checking in: once it proves it's on the host's Plex server, it hears what's on
    * (and the code), and hears straight away when the host invites it.
    */
-  private fun look(socket: Socket, ws: ServerWebSocket, hello: ByteArray) {
+  private fun look(conn: Conn, ws: ServerWebSocket, hello: ByteArray) {
+    val socket = conn.socket
     val (version, claimed) = Wire.read(hello).run { readInt() to readUTF() }
-    if (version != Wire.VERSION) return reject(ws, "The host has a different version of Marquee VR.")
-    val verdict = if (verify != null) onServer(socket, ws, verify) else Verdict(true)
-    if (!verdict.ok) return reject(ws, NOT_ON_SERVER)
+    if (version != Wire.VERSION) return reject(ws, "The host has a different version of StormLight.")
+    val verdict = if (verify != null) onServer(conn, ws, verify, "") else Verdict(true)
+    if (!verdict.ok) return reject(ws, verdict.reason ?: NOT_ON_SERVER)
     val watcher = Watcher((verdict.name ?: claimed).take(60), ws)
-    synchronized(lock) {
-      if (watchers.size >= MAX_WATCHERS) return reject(ws, "Too many people are checking in. Try again soon.")
-      watchers += watcher
-      watcher.outbox.offer(roomFor(watcher))
+    val room = synchronized(lock) {
+      if (watchers.size >= MAX_WATCHERS) null
+      else {
+        watchers += watcher
+        watcher.outbox.offer(roomFor(watcher))
+        true
+      }
     }
+    // (Said outside the lock: turning someone away takes a moment, and the whole room waits on the lock.)
+    if (room == null) return reject(ws, "Too many people are checking in. Try again soon.")
     thread(name = "Marquee lobby sender", isDaemon = true) {
       try {
         while (watcher.open && !closed) {
@@ -193,6 +273,7 @@ class Relay(
     try {
       socket.soTimeout = 40_000 // Their app pings now and then.
       while (watcher.open && !closed) {
+        conn.allow(LOOK_SECONDS)
         val message = ws.read() ?: break
         if (message.isNotEmpty() && message[0].toInt() == Wire.PING) {
           val sent = Wire.read(message).readLong()
@@ -232,14 +313,6 @@ class Relay(
   private fun same(a: String, b: String) =
       java.security.MessageDigest.isEqual(a.toByteArray(), b.toByteArray())
 
-  private fun guessing(): Boolean = synchronized(wrongCodes) {
-    val now = clock()
-    while (wrongCodes.isNotEmpty() && now - wrongCodes.first() > 60_000) wrongCodes.removeFirst()
-    wrongCodes.size >= MAX_WRONG_CODES
-  }
-
-  private fun wrong() = synchronized(wrongCodes) { wrongCodes.addLast(clock()) }
-
   /**
    * True when [member] sends far more than anyone does (poses, voice and pings are about 75 small
    * messages a second): they're let go, so they can't push everyone else's queues over.
@@ -250,19 +323,22 @@ class Relay(
       member.second = second
       member.messages = 0
       member.bytes = 0
+      member.places = 0
     }
     member.messages++
     member.bytes += size
     return member.messages > MAX_MESSAGES_PER_SECOND || member.bytes > MAX_BYTES_PER_SECOND
   }
 
-  private fun admit(ws: ServerWebSocket, name: String, isHost: Boolean): Member {
+  /** Lets someone in, or returns null when the room has filled up meanwhile. */
+  private fun admit(ws: ServerWebSocket, name: String, isHost: Boolean): Member? {
     val member: Member
     val welcome: ByteArray
     synchronized(lock) {
+      if (members.size >= MAX_MEMBERS) return null
       val id = (1..255).first { it !in members }
       val colour = (0 until MAX_MEMBERS).first { c -> members.values.none { it.colour == c } }
-      member = Member(id, name, colour, ws)
+      member = Member(id, name, colour, ws, isHost)
       if (isHost) hostId = id
       val others = members.values.toList()
       welcome =
@@ -285,15 +361,14 @@ class Relay(
         writeByte(colour)
       }
       for (other in others) offer(other, joined)
+      // The welcome goes in first, under the lock, so news of others can't overtake it.
+      offer(member, welcome)
+      place?.let { offer(member, it) }
+      watch?.let { offer(member, it) }
       members[id] = member
       tellWatchers()
     }
     thread(name = "Marquee sender", isDaemon = true) { send(member) }
-    offer(member, welcome)
-    synchronized(lock) {
-      place?.let { offer(member, it) }
-      watch?.let { offer(member, it) }
-    }
     return member
   }
 
@@ -301,7 +376,7 @@ class Relay(
     val type = message[0].toInt()
     when {
       type == Wire.INVITE -> {
-        if (member.id != hostId) return
+        if (!member.isHost) return
         val names = Wire.read(message).run { List(readUnsignedByte()) { readUTF().lowercase() } }.toSet()
         synchronized(lock) {
           invited = names
@@ -316,11 +391,15 @@ class Relay(
         })
       }
       Wire.isPassed(type) -> {
+        // What everyone else would choke on goes no further.
+        if (!Wire.wellFormed(message)) return
+        // Changing the place moves everyone, so it's kept to the odd change, not a stream of them.
+        if (type == Wire.PLACE && ++member.places > MAX_PLACES_PER_SECOND) return
         val stamped = Wire.stamped(message, member.id)
         synchronized(lock) {
           when (type) {
             Wire.WATCH -> {
-              if (member.id != hostId) return
+              if (!member.isHost) return
               watch = stamped
               val title = runCatching { Wire.read(stamped, 2).run { readUTF(); readUTF(); readUTF(); readUTF() } }.getOrDefault("")
               if (title != shownTitle) {
@@ -365,6 +444,8 @@ class Relay(
     val left = Wire.write(Wire.LEFT) { writeByte(member.id) }
     synchronized(lock) {
       if (members.remove(member.id) == null) return
+      // Whoever takes this number next must not take the host's say with it.
+      if (member.id == hostId) hostId = -1
       for (other in members.values) offer(other, left)
       tellWatchers()
     }
@@ -385,6 +466,8 @@ class Relay(
       }
       watchers.clear()
     }
+    // And everyone still on the doorstep.
+    for (conn in open) runCatching { conn.socket.close() }
   }
 
   companion object {
@@ -396,6 +479,18 @@ class Relay(
     private const val MAX_CONNECTIONS = 64
     private const val MAX_WATCHERS = 32
     private const val MAX_WRONG_CODES = 20
+    private const val MAX_FAILED_CHECKS = 20
+    /** How long a wrong try waits once there have been many. */
+    private const val SLOW_MS = 3_000L
+    private const val MAX_PLACES_PER_SECOND = 2
+    // How long a connection has for each step before it is closed.
+    private const val HELLO_SECONDS = 15
+    private const val CHECK_SECONDS = 30
+    private const val IDLE_SECONDS = 30
+    private const val LOOK_SECONDS = 60
+    private const val FULL = "The room is full."
+    const val OWNER_ELSEWHERE =
+        "This room can't check the Plex server's own account. Its owner can join rooms hosted from their own Plex account."
     private const val MAX_MESSAGES_PER_SECOND = 300
     private const val MAX_BYTES_PER_SECOND = 64 * 1024
 

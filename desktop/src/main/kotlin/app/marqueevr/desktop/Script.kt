@@ -87,6 +87,14 @@ class Script(file: File, private val window: MainWindow) {
       "adapter" -> window.together { t ->
         t.chooseAdapter(if (rest == "auto") "" else RoomAddressAdapters.byAddress(rest))
       }
+      // StormAmp at one address, without looking round the network for it: the question, then "yes" to it.
+      "stormamp" -> window.stormAmp {
+        if (rest == "yes") it.connect()
+        else {
+          it.type(rest)
+          it.tryTyped()
+        }
+      }
       "room" -> println("room: ${window.room()}")
       "quit" -> window.close()
       else -> println("Unknown step: $line")

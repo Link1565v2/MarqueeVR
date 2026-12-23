@@ -37,8 +37,8 @@ fun MouseHints() {
     Hint("Space  J  L", "Play or pause, skip back or ahead")
     Hint("Middle-drag", "Move a floating screen; the wheel resizes it (or scrolls a menu)")
     Hint("M", "Mute or unmute your microphone in a room")
-    Hint("F11", "Full screen      Home: look ahead")
-    Hint("F5", "Look for a VR headset")
+    Hint("F", "Just the film, full screen; F again for the cinema")
+    Hint("F11  Home  F5", "Full screen; look ahead; look for a VR headset")
     Text("F1 shows or hides this card", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
   }
 }

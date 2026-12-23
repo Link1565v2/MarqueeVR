@@ -140,10 +140,83 @@ class CoreTest {
     val remote = PlexConnection(uri = "https://remote")
     val local = PlexConnection(uri = "https://local", address = "10.0.0.2", local = true)
     val ranked = PlexAccount.candidates(listOf(relay, remote, local)).sortedBy(PlexAccount::rank)
+    // Every https address comes before the plain one, which is there for routers that block plex.direct names.
     assertEquals(
-        listOf("https://local", "http://10.0.0.2:32400", "https://remote", "https://relay"),
+        listOf("https://local", "https://remote", "https://relay", "http://10.0.0.2:32400"),
         ranked.map { it.uri },
     )
+  }
+
+  @Test
+  fun plainAddressesAreOnlyTriedWhenNoSecureOneIsTheServer() = runBlocking {
+    val remote = PlexConnection(uri = "https://remote")
+    val local = PlexConnection(uri = "https://local", address = "10.0.0.2", local = true)
+    val tried = java.util.Collections.synchronizedList(ArrayList<String>())
+
+    // The remote https address answers: the plain local one is never asked, though it would have ranked first.
+    val secure = PlexAccount.reachable(listOf(remote, local)) { tried += it.host; it.host == "remote" || !it.isHttps }
+    assertEquals("https://remote", secure?.first?.uri)
+    assertEquals(setOf("remote", "local"), tried.toSet())
+
+    // No https address answers: now the plain one is.
+    tried.clear()
+    val plain = PlexAccount.reachable(listOf(remote, local)) { tried += it.host; !it.isHttps }
+    assertEquals("http://10.0.0.2:32400", plain?.first?.uri)
+    assertTrue("10.0.0.2" in tried)
+
+    assertNull(PlexAccount.reachable(listOf(remote, local)) { false })
+  }
+
+  @Test
+  fun theAccountTokenNeverGoesOutUnencrypted() {
+    json("""{"MediaContainer":{"machineIdentifier":"m1"}}""")
+    val url = web.url("/").toString().trimEnd('/')
+    // (no token of the server's own, and only a plain http address)
+    val resource = PlexResource("Home", "server", "m1", null, true, listOf(PlexConnection(uri = url, local = true)))
+    assertThrows(PlexException::class.java) { runBlocking { PlexAccount(http).connect(resource, "account") } }
+    assertEquals(1, web.requestCount)
+    assertNull(web.takeRequest().getHeader("X-Plex-Token"))
+  }
+
+  @Test
+  fun theTokenStaysOnTheHostItWasSentTo() = runBlocking {
+    val elsewhere = MockWebServer()
+    elsewhere.start()
+    // The same machine by its other name: another host, as far as a request can tell.
+    val otherName = if (web.hostName == "127.0.0.1") "localhost" else "127.0.0.1"
+    web.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "http://$otherName:${elsewhere.port}/library/sections"))
+    elsewhere.enqueue(MockResponse().setBody("{}"))
+    web.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/moved"))
+    json("{}")
+
+    http.get(web.url("/library/sections"), "secret")
+    assertEquals("secret", web.takeRequest().getHeader("X-Plex-Token"))
+    val followed = elsewhere.takeRequest()
+    assertNull(followed.getHeader("X-Plex-Token"))
+    assertEquals("client", followed.getHeader("X-Plex-Client-Identifier"))
+
+    // Sent on within the same host, it keeps its token.
+    http.get(web.url("/library/sections"), "secret")
+    web.takeRequest()
+    assertEquals("secret", web.takeRequest().getHeader("X-Plex-Token"))
+    elsewhere.shutdown()
+  }
+
+  @Test
+  fun addressesFromTheServerStayOnTheServer() {
+    val server = server()
+    assertEquals("/library/parts/7/1/film.mkv", server.url("/library/parts/7/1/film.mkv").encodedPath)
+    // A "path" that would turn the server's address into the sign-in for another host.
+    assertThrows(PlexException::class.java) { server.url("@evil.example/library/parts/7") }
+    assertThrows(PlexException::class.java) { server.url(".evil.example/library/parts/7") }
+    assertThrows(PlexException::class.java) { server.url("0/library/parts/7") } // (another port)
+  }
+
+  @Test
+  fun aReplyOfTheWrongShapeIsOneKindOfFailure() {
+    // An object where text belongs fails differently from broken JSON; both are a PlexException.
+    assertThrows(PlexException::class.java) { PlexHttp.decode<PlexResource>("""{"owned":{}}""") }
+    assertThrows(PlexException::class.java) { PlexHttp.decode<PlexResource>("""{"owned":""") }
   }
 
   @Test
@@ -311,6 +384,29 @@ class CoreTest {
     }
   }
 
+  /**
+   * A web page is flat whatever the screen's curve, with the frame and curtains built round it: nothing of them
+   * stands in front of the page, or right behind it.
+   */
+  @Test
+  fun nothingCoversAPageOnACurvedScreen() {
+    for (place in cinemas) for (curve in listOf(0f, 0.5f, 1f)) for (scale in listOf(0.4f, 1f, 1.1f)) {
+      val settings = CinemaSettings(place, curve = curve, screenScale = scale)
+      val page = CinemaLayout.page(settings)
+      assertEquals(null, page.radius)
+      assertEquals(1.6f, page.width / page.height, 0.001f)
+      val fitted = surround(place, page, lit.getValue(place), film = true)
+      for (u in listOf(0.03f, 0.27f, 0.5f, 0.77f, 0.97f)) for (v in listOf(0.05f, 0.52f, 0.95f)) {
+        val x = (u - 0.5f) * page.width
+        val y = page.y + (v - 0.5f) * page.height
+        val from = page.wrap(x, y, 0.3f)
+        val to = page.wrap(x, y, -0.15f)
+        val hit = firstHit(scenes.getValue(place), from, to) ?: firstHit(fitted, from, to)
+        assertTrue("$place curve $curve size $scale at $u $v: $hit", hit == null || "Mask" in hit)
+      }
+    }
+  }
+
   /** The menu and the controls are drawn inside the room, so furniture must stay clear of them. */
   @Test
   fun nothingCoversThePanels() {
@@ -411,6 +507,78 @@ class CoreTest {
       if (screen.radius == null) assertEquals("$place", screen.z - Snacks.SCREEN_GAP, splat!!.at.z, 0.01f)
       assertTrue("$place splat at ${splat!!.at.z}", splat.at.z < screen.z && splat.at.z > screen.z - 0.5f)
     }
+  }
+
+  /**
+   * A bare hand's overarm throw in the Theatre: up and back behind the head, then forwards for
+   * 0.15 s and down to the lap. [grip] and [seen] say what the headset makes of it at each moment,
+   * counted from when the hand starts forwards. Returns the splat, if it reached anything.
+   */
+  private fun overarm(grip: (Float) -> Boolean, seen: (Float) -> Boolean = { true }): Pair<V3?, Float> {
+    val (snacks, settings) = snacksIn(Environment.Theatre)
+    val bowl = snacks.tray!!.first.at + V3(0f, 0.08f, 0f)
+    val head = CinemaLayout.floor(settings) + V3(0f, 1.2f, 0f)
+    val screen = snacks.screen!!
+    snacks.look = (V3(screen.x, screen.y, screen.z) - head).normalized()
+    fun mix(a: V3, b: V3, k: Float) = a + (b - a) * k.coerceIn(0f, 1f)
+    val back = head + V3(-0.2f, 0.15f, -0.2f)
+    val front = head + V3(-0.1f, 0.1f, 0.4f)
+    val lap = head + V3(-0.1f, -0.5f, 0.25f)
+    snacks.step(listOf(Hand(0, bowl, false, bare = true, tracked = true)), 1 / 72f)
+    var t = -0.5f
+    while (t < 0.6f) {
+      val at = if (t < 0f) mix(bowl, back, (t + 0.5f) / 0.4f) else if (t < 0.15f) mix(back, front, t / 0.15f) else mix(front, lap, (t - 0.15f) / 0.15f)
+      snacks.step(if (seen(t)) listOf(Hand(0, at, grip(t), bare = true, tracked = true)) else emptyList(), 1 / 72f)
+      t += 1 / 72f
+    }
+    repeat(72 * 4) { snacks.step(listOf(Hand(0, lap, false, bare = true, tracked = true)), 1 / 72f) }
+    return snacks.shown().find { it.kind == Snack.Splat }?.at to screen.z
+  }
+
+  private fun assertReaches(what: String, throwIt: Pair<V3?, Float>) {
+    val (splat, screen) = throwIt
+    assertTrue("$what: splat at ${splat?.let { "${it.x} ${it.y} ${it.z}" }}, screen at $screen", splat != null && splat.z > screen - 0.6f)
+  }
+
+  @Test
+  fun aThrowReachesTheScreenHoweverLateTheHandIsSeenToOpen() {
+    for (open in listOf(0.1f, 0.15f, 0.2f, 0.28f, 0.4f, 9f)) assertReaches("open at $open", overarm({ it < open }))
+  }
+
+  @Test
+  fun aBlinkWhileWindingUpDropsNothing() {
+    assertReaches("blink", overarm({ it < 0.15f && it !in -0.2f..-0.18f }))
+    assertReaches("out of sight behind the head", overarm({ it < 0.15f }, seen = { it !in -0.2f..0.05f }))
+    assertReaches("never seen again", overarm({ it < 0.15f }, seen = { it < -0.15f }))
+  }
+
+  @Test
+  fun aHandLoweredOutOfSightThrowsNothing() {
+    val (snacks, _) = snacksIn(Environment.Theatre)
+    val bowl = snacks.tray!!.first.at + V3(0f, 0.08f, 0f)
+    snacks.look = V3(0f, 0f, 1f)
+    fun hand(at: V3, grip: Boolean) = listOf(Hand(0, at, grip, bare = true, tracked = true))
+    snacks.step(hand(bowl, false), 1 / 72f)
+    for (i in 0..20) snacks.step(hand(bowl + V3(0f, 0.3f * i / 20, 0f), true), 1 / 72f)
+    assertEquals(Snack.Tomato, snacks.holding(0))
+    for (i in 0..12) snacks.step(hand(bowl + V3(0f, 0.3f - 0.03f * i, -0.01f * i), true), 1 / 72f)
+    repeat(300) { snacks.step(emptyList(), 1 / 72f) }
+    val at = snacks.shown().filter { it.kind == Snack.Tomato || it.kind == Snack.Splat }.map { (it.at - bowl).length() }
+    assertTrue("$at", at.isNotEmpty() && at.all { it < 2.5f })
+  }
+
+  @Test
+  fun lettingGoOfSomethingGentlyJustDropsIt() {
+    val (snacks, _) = snacksIn(Environment.Theatre)
+    val bowl = snacks.tray!!.first.at + V3(0f, 0.08f, 0f)
+    snacks.look = V3(0f, 0f, 1f)
+    fun hand(at: V3, grip: Boolean) = listOf(Hand(0, at, grip, bare = true, tracked = true))
+    snacks.step(hand(bowl, false), 1 / 72f)
+    for (i in 0..72) snacks.step(hand(bowl + V3(0f, 0.2f, 0.3f) * (i / 72f), true), 1 / 72f)
+    assertEquals(Snack.Tomato, snacks.holding(0)) // Carried slowly, it stays in the hand.
+    repeat(200) { snacks.step(hand(bowl + V3(0f, 0.2f, 0.3f), false), 1 / 72f) }
+    val at = snacks.shown().first { it.kind == Snack.Tomato || it.kind == Snack.Splat }.at
+    assertTrue("rolled to ${at.z - bowl.z}", (at - bowl).length() < 2.5f)
   }
 
   @Test

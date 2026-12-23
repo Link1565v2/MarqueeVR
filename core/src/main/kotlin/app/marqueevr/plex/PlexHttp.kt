@@ -5,7 +5,6 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.Callback
@@ -21,7 +20,7 @@ data class ClientIdentity(
     val platform: String,
     val device: String,
     val version: String,
-    val product: String = "Marquee VR",
+    val product: String = "StormLight",
 ) {
   fun headers(): Map<String, String> =
       mapOf(
@@ -37,11 +36,31 @@ data class ClientIdentity(
 
 class PlexException(message: String, val status: Int = 0) : IOException(message)
 
+/**
+ * Keeps the Plex token on the host it was meant for. A reply can send a request on to another address, and the
+ * token, being a header of Plex's own, would otherwise go along with it: here it's taken off when that address
+ * is on another host, or is plain http when the request began as https. For any client that sends the token.
+ */
+fun OkHttpClient.Builder.keepPlexTokenOnOneHost(): OkHttpClient.Builder = addNetworkInterceptor { chain ->
+  val request = chain.request()
+  val first = chain.call().request().url
+  val elsewhere = request.url.host != first.host || (first.isHttps && !request.url.isHttps)
+  chain.proceed(
+      if (elsewhere && request.header(PLEX_TOKEN_HEADER) != null) {
+        request.newBuilder().removeHeader(PLEX_TOKEN_HEADER).build()
+      } else request,
+  )
+}
+
+/** The header the Plex token travels in. */
+const val PLEX_TOKEN_HEADER = "X-Plex-Token"
+
 class PlexHttp(val identity: ClientIdentity) {
   val client: OkHttpClient =
       OkHttpClient.Builder()
           .connectTimeout(10, TimeUnit.SECONDS)
           .readTimeout(30, TimeUnit.SECONDS)
+          .keepPlexTokenOnOneHost()
           .build()
 
   suspend fun get(url: HttpUrl, token: String?, client: OkHttpClient = this.client) =
@@ -55,7 +74,7 @@ class PlexHttp(val identity: ClientIdentity) {
   ): String {
     val builder = Request.Builder().url(url).header("Accept", "application/json")
     identity.headers().forEach { (name, value) -> builder.header(name, value) }
-    if (token != null) builder.header("X-Plex-Token", token)
+    if (token != null) builder.header(PLEX_TOKEN_HEADER, token)
     builder.method(method, if (method == "GET") null else ByteArray(0).toRequestBody())
     return client.newCall(builder.build()).await()
   }
@@ -67,11 +86,15 @@ class PlexHttp(val identity: ClientIdentity) {
       isLenient = true
     }
 
-    /** Unreadable replies become a [PlexException], so callers only handle one kind of failure. */
+    /**
+     * Unreadable replies become a [PlexException], so callers only handle one kind of failure. That takes in
+     * a value of the wrong shape (an object where text belongs), which fails as a plain
+     * IllegalArgumentException; SerializationException is one of those too.
+     */
     inline fun <reified T> decode(body: String): T =
         try {
           json.decodeFromString<T>(body)
-        } catch (_: SerializationException) {
+        } catch (_: IllegalArgumentException) {
           throw PlexException("Plex sent a reply this app doesn't understand.")
         }
   }
@@ -89,7 +112,10 @@ private suspend fun Call.await(): String = suspendCancellableCoroutine { continu
           val result = runCatching {
             response.use {
               if (!it.isSuccessful) throw PlexException(describe(it.code), it.code)
-              it.body?.string().orEmpty()
+              val body = it.body ?: return@use ""
+              // No list this app asks for comes near this size; past it, something else is answering.
+              if (body.source().request(MAX_REPLY + 1)) throw PlexException("Plex sent more than this app can read.")
+              body.string()
             }
           }
           if (!continuation.isActive) return
@@ -98,6 +124,8 @@ private suspend fun Call.await(): String = suspendCancellableCoroutine { continu
       },
   )
 }
+
+private const val MAX_REPLY = 32L * 1024 * 1024
 
 private fun describe(status: Int) =
     when (status) {

@@ -46,7 +46,8 @@ import app.marqueevr.party.Together
 fun TogetherPage(together: Together) {
   val state by together.state.collectAsState()
   Column(
-      Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(32.dp, 28.dp),
+      Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+          .padding(if (LocalNarrow.current) 16.dp else 32.dp, if (LocalCompact.current) 16.dp else 28.dp),
       verticalArrangement = Arrangement.spacedBy(14.dp),
   ) {
     Label("Watch together", size = 30, weight = FontWeight.SemiBold)
@@ -88,19 +89,22 @@ private fun Start(state: RoomState, together: Together) {
     }
     Spacer(Modifier.height(8.dp))
   }
+  val phone = LocalCompact.current
   Label(
       "Watch with friends: everyone sits in the same cinema, sees each other, talks, and the film " +
           "plays at the same moment for all. Guests need their own Plex account with access to the " +
-          "host's library.",
+          "host's library." +
+          if (phone) " On a phone there's no cinema: you watch the film and hear the others, and they see you in a seat." else "",
       Modifier.widthIn(max = 760.dp),
       color = Palette.Muted,
-      lines = 4,
+      lines = if (phone) 9 else 4,
   )
   Spacer(Modifier.height(4.dp))
   Label("Host a room", size = 20, weight = FontWeight.SemiBold)
   Label(
-      "This headset or PC runs the room while you're in it.",
+      if (phone) "This phone runs the room while you're in it, so keep StormLight open." else "This headset or PC runs the room while you're in it.",
       color = Palette.Muted,
+      lines = 2,
   )
   Pill("Start a room", selected = true) { together.host() }
   Adapters(state, together)
@@ -109,7 +113,8 @@ private fun Start(state: RoomState, together: Together) {
   Label("Join a room", size = 20, weight = FontWeight.SemiBold)
   val address = state.address
   val code = state.code6
-  Field(address, "Address, like marquee.example.com or 203.0.113.5:8790", state.typingAddress, { together.typeInto(true) }) {
+  val hint = if (LocalNarrow.current) "Address, like 203.0.113.5:8790" else "Address, like marquee.example.com or 203.0.113.5:8790"
+  Field(address, hint, state.typingAddress, { together.typeInto(true) }) {
     together.editAddress(it)
   }
   Field(code, "Room code", !state.typingAddress, { together.typeInto(false) }) { together.editCode(it) }
@@ -124,7 +129,7 @@ private fun PassingOn(state: RoomState, together: Together) {
   Label("Rooms from your other devices", size = 20, weight = FontWeight.SemiBold)
   Label(
       "When your Quest hosts, it tells this PC, and friends who reach this PC on port ${state.port} " +
-          "are passed on to it. Point nginx or your router at this PC only. Marquee VR has to be open here.",
+          "are passed on to it. Point nginx or your router at this PC only. StormLight has to be open here.",
       Modifier.widthIn(max = 760.dp),
       color = Palette.Muted,
       lines = 3,
@@ -193,7 +198,7 @@ private fun Invite(state: RoomState, together: Together) {
         )
     else -> {
       Label(
-          "Friends with Marquee VR open hear about it at once, if they've joined you here before.",
+          "Friends with StormLight open hear about it at once, if they've joined you here before.",
           Modifier.widthIn(max = 760.dp), color = Palette.Muted, size = 16, lines = 2,
       )
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -209,13 +214,14 @@ private fun Invite(state: RoomState, together: Together) {
 @Composable
 private fun Hosting(state: RoomState, together: Together) {
   Label("Your room is open. Friends join with your address and this code:", color = Palette.Muted, lines = 2)
-  Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+  val narrow = LocalNarrow.current
+  Row(horizontalArrangement = Arrangement.spacedBy(if (narrow) 6.dp else 10.dp)) {
     state.code.forEach { letter ->
       Box(
-          Modifier.size(64.dp, 80.dp).clip(CardShape).background(Palette.Raised2),
+          Modifier.size(if (narrow) 44.dp else 64.dp, if (narrow) 58.dp else 80.dp).clip(CardShape).background(Palette.Raised2),
           contentAlignment = Alignment.Center,
       ) {
-        Label("$letter", size = 42, weight = FontWeight.Bold, color = Palette.Bulb)
+        Label("$letter", size = if (narrow) 30 else 42, weight = FontWeight.Bold, color = Palette.Bulb)
       }
     }
   }

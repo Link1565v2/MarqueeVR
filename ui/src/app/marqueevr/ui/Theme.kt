@@ -34,13 +34,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** Warm house-light colours, so the panels feel like part of the cinema. */
+/** StormAmp's dark greys, so the two apps look like one family. */
 object Palette {
-  val Background = Color(0xFF15110F)
-  val Raised = Color(0xFF241D1A)
-  val Raised2 = Color(0xFF372C27)
-  val Text = Color(0xFFF6EFE6)
-  val Muted = Color(0xFFB9ABA0)
+  val Background = Color(0xFF161615)
+  val Raised = Color(0xFF1F1F1D)
+  val Raised2 = Color(0xFF2A2A27)
+  val Text = Color(0xFFECEBE6)
+  val Muted = Color(0xFF9B9A93)
   val Alert = Color(0xFFFF9A86)
 
   /** The picked menu colour (Plex orange unless another is saved). */

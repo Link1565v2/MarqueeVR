@@ -1,10 +1,10 @@
-package app.marqueevr.desktop
+package app.marqueevr.scene
 
+import app.marqueevr.scene.gl.*
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import org.joml.Matrix4f
 import org.joml.Vector4f
-import org.lwjgl.opengl.GL43C.*
-import org.lwjgl.opengl.GL46C.GL_TEXTURE_MAX_ANISOTROPY
-import org.lwjgl.system.MemoryStack
 
 class Program(vertex: String, fragment: String) {
   private val id = glCreateProgram()
@@ -14,7 +14,7 @@ class Program(vertex: String, fragment: String) {
     val shaders =
         listOf(GL_VERTEX_SHADER to vertex, GL_FRAGMENT_SHADER to fragment).map { (type, source) ->
           val shader = glCreateShader(type)
-          glShaderSource(shader, "#version 430 core\n$source")
+          glShaderSource(shader, GL.header + source)
           glCompileShader(shader)
           check(glGetShaderi(shader, GL_COMPILE_STATUS) == GL_TRUE) { glGetShaderInfoLog(shader) }
           glAttachShader(id, shader)
@@ -33,8 +33,11 @@ class Program(vertex: String, fragment: String) {
 
   fun set(name: String, value: Vector4f) = set(name, value.x, value.y, value.z, value.w)
 
-  fun set(name: String, matrix: Matrix4f) =
-      MemoryStack.stackPush().use { glUniformMatrix4fv(at(name), false, matrix[it.mallocFloat(16)]) }
+  private val matrixValues = FloatArray(16)
+
+  fun set(name: String, matrix: Matrix4f) = glUniformMatrix4fv(at(name), false, matrix.get(matrixValues))
+
+  fun set(name: String, unit: Int) = glUniform1i(at(name), unit)
 }
 
 /** Vertices with any number of float attributes, such as position (3) then texture position (2). */
@@ -92,8 +95,14 @@ class Picture(val width: Int, val height: Int) {
   /** [pixels] is the address of premultiplied BGRA rows with no gaps. */
   fun upload(pixels: Long) {
     glBindTexture(GL_TEXTURE_2D, id)
-    nglTexSubImage2D(
-        GL_TEXTURE_2D, 0, 0, 0, width, height, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, pixels)
+    GL.api.texSubImageBgra(width, height, pixels)
+    updateMips()
+  }
+
+  /** [pixels] holds premultiplied RGBA rows with no gaps. */
+  fun upload(pixels: ByteBuffer) {
+    glBindTexture(GL_TEXTURE_2D, id)
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels)
     updateMips()
   }
 
@@ -107,10 +116,10 @@ class Picture(val width: Int, val height: Int) {
   companion object {
     fun solid(argb: Int) =
         Picture(1, 1).apply {
-          MemoryStack.stackPush().use { stack ->
-            val pixel = stack.ints(argb)
-            upload(org.lwjgl.system.MemoryUtil.memAddress(pixel))
-          }
+          val pixel = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
+          pixel.put((argb shr 16).toByte()).put((argb shr 8).toByte()).put(argb.toByte()).put((argb ushr 24).toByte())
+          pixel.flip()
+          upload(pixel)
         }
   }
 }

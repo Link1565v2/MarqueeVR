@@ -2,6 +2,7 @@ package app.marqueevr.quest
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
 import android.util.Log
 import android.view.Surface
 import androidx.annotation.OptIn
@@ -48,8 +49,11 @@ class QuestPlayer(private val context: Context) : Player {
   private var tracksChosen = false
   private var mixer = StereoMixer()
 
+  /** Where the film was when its player was last closed, so the place isn't lost with it. */
+  private var lastPositionMs = 0L
+
   override val positionMs: Long
-    get() = exo?.currentPosition ?: 0
+    get() = exo?.currentPosition ?: lastPositionMs
 
   override val durationMs: Long
     get() = exo?.duration?.takeIf { it != C.TIME_UNSET } ?: 0
@@ -69,6 +73,7 @@ class QuestPlayer(private val context: Context) : Player {
     this.plan = plan
     tracksChosen = false
     release()
+    lastPositionMs = plan.startMs
     val mixer = StereoMixer().also { it.setBoost(model.boost.value.decibels) }
     this.mixer = mixer
     val http = OkHttpDataSource.Factory(model.http.client).setDefaultRequestProperties(plan.headers)
@@ -128,7 +133,10 @@ class QuestPlayer(private val context: Context) : Player {
   override fun stop() = release()
 
   fun release() {
-    exo?.release()
+    exo?.let {
+      lastPositionMs = it.currentPosition
+      it.release()
+    }
     exo = null
     _cues.value = emptyList()
   }
@@ -194,9 +202,23 @@ class QuestPlayer(private val context: Context) : Player {
     }
 
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+      if (exo !== player) return
       // Keep the controls honest when the system pauses playback, such as for a call.
-      if (exo === player) model.setPlaying(playWhenReady)
+      model.setPlaying(playWhenReady)
+      val bySystem =
+          reason == Media3Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
+              reason == Media3Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
+      if (!playWhenReady && bySystem && stillPlaying()) {
+        // A guest in a room can't pause, so the film is still meant to be playing, and the host's
+        // next "play" would change nothing: carry on by itself once the interruption has passed.
+        Handler(player.applicationLooper).postDelayed(
+            { if (exo === player && !player.playWhenReady && stillPlaying()) player.playWhenReady = true },
+            RESUME_AFTER_MS,
+        )
+      }
     }
+
+    private fun stillPlaying() = model.playing.value?.playing == true
 
     override fun onVideoSizeChanged(videoSize: VideoSize) {
       if (exo !== player) return
@@ -214,7 +236,13 @@ class QuestPlayer(private val context: Context) : Player {
 
     override fun onPlayerError(error: PlaybackException) {
       Log.w("MarqueeVR", "Playback failed: ${error.errorCodeName}", error)
-      if (exo === player) model.onPlayerError("Playback stopped (${error.errorCodeName}).")
+      // The connection failing isn't the file's fault, and is no reason to have the server convert it.
+      val network =
+          error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+              error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+      if (exo === player) {
+        model.onPlayerError("Playback stopped (${error.errorCodeName}).", network = network)
+      }
     }
   }
 
@@ -282,6 +310,7 @@ class QuestPlayer(private val context: Context) : Player {
 
   companion object {
     private const val SIDECAR = "sidecar"
+    private const val RESUME_AFTER_MS = 1_500L
 
     fun subtitleMime(stream: MediaStream): String? =
         when (stream.codec.lowercase()) {

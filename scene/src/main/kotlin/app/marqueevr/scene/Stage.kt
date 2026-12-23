@@ -1,4 +1,4 @@
-package app.marqueevr.desktop
+package app.marqueevr.scene
 
 import app.marqueevr.PlayingState
 import app.marqueevr.cinema.CinemaLayout
@@ -18,6 +18,7 @@ import app.marqueevr.cinema.Venue
 import app.marqueevr.cinema.scenery
 import app.marqueevr.cinema.surround
 import app.marqueevr.cinema.wrap
+import java.nio.ByteBuffer
 import java.util.concurrent.CompletableFuture
 import kotlin.math.PI
 import kotlin.math.cos
@@ -26,7 +27,7 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 import org.joml.Matrix4f
 import org.joml.Vector3f
-import org.lwjgl.opengl.GL43C.*
+import app.marqueevr.scene.gl.*
 
 /**
  * A flat panel. Uses the same coordinates as [CinemaLayout]: +X right, +Y up, +Z towards the
@@ -61,19 +62,30 @@ class Board(
   }
 }
 
-class Ray(val origin: Vector3f, val direction: Vector3f) {
+/** [up]: for a controller, the way its top faces, so its model turns with the wrist. */
+class Ray(val origin: Vector3f, val direction: Vector3f, val up: Vector3f? = null) {
   fun at(distance: Float): Vector3f = Vector3f(origin).fma(distance, direction)
 }
 
-/** A panel in the scene with its picture on the graphics card. */
+/** A panel in the scene with its picture on the graphics card, made there on first use. */
 class SceneBoard(val panel: Surface) {
-  val picture = Picture(panel.width, panel.height)
+  val picture by lazy { Picture(panel.width, panel.height) }
   var board: Board? = null
 }
 
 /** Draws the rooms, the film and the panels. Runs on the graphics thread only. */
-class Stage(private val player: MpvPlayer) {
-  private val room = Program(ROOM_VERTEX, ROOM_FRAGMENT.replace("//LIGHTING", lighting()))
+/**
+ * [perVertexLight]: work out the room's light at the corners of its triangles, as the Quest version
+ * does, for headsets with a phone's graphics. Only surface texture and polished reflections stay per
+ * pixel.
+ */
+class Stage(private val player: VideoSource, perVertexLight: Boolean = false) {
+  private val room =
+      if (perVertexLight)
+          Program(
+              LIT_ROOM_VERTEX.replace("//LIGHTING", lighting()),
+              LIT_ROOM_FRAGMENT.replace("//LIGHTING", lighting()))
+      else Program(ROOM_VERTEX, ROOM_FRAGMENT.replace("//LIGHTING", lighting()))
   private val image = Program(IMAGE_VERTEX, IMAGE_FRAGMENT)
   private val points = Program(STAR_VERTEX, STAR_FRAGMENT)
 
@@ -100,9 +112,27 @@ class Stage(private val player: MpvPlayer) {
     get() = placement ?: CinemaLayout.screen(settings, 16f / 9f)
   private var surroundFor: Any? = null
   private val quad = VertexBuffer(3, 2)
+  private val handMeshes = List(2) { VertexBuffer(3, 2) }
 
   private val black = Picture.solid(0xFF000000.toInt())
   private val white = Picture.solid(-1)
+
+  /** A white circle with a soft edge, for the pointer's end. */
+  private val disc by lazy {
+    val size = 64
+    Picture(size, size).apply {
+      val pixels = ByteBuffer.allocateDirect(size * size * 4)
+      for (y in 0 until size) for (x in 0 until size) {
+        val away = sqrt((x - 31.5f) * (x - 31.5f) + (y - 31.5f) * (y - 31.5f))
+        val cover = ((30f - away) / 3f).coerceIn(0f, 1f)
+        // Premultiplied, in screen colours; the edge's colour is linear light once read back.
+        val light = (255 * Math.pow(cover.toDouble(), 1 / 2.2)).toInt().toByte()
+        pixels.put(light).put(light).put(light).put((255 * cover).toInt().toByte())
+      }
+      pixels.flip()
+      upload(pixels)
+    }
+  }
   private var video: Picture? = null
   private var videoFramebuffer = 0
   private var hasPicture = false
@@ -123,6 +153,29 @@ class Stage(private val player: MpvPlayer) {
   /** Where each controller in the viewer's hands is, pointing the way it aims. */
   var controllers: List<Ray> = emptyList()
 
+  /** The viewer's bare hands as triangles, each corner as [HandShape.mesh] makes them. */
+  var hands: List<FloatArray> = emptyList()
+    set(value) {
+      field = value
+      value.forEachIndexed { i, triangles -> handMeshes[i].upload(triangles) }
+    }
+
+  /**
+   * Leaves a hole where the flat screen is, for a headset that shows the film there itself, on a
+   * layer behind the scene. What is in front of the screen still covers it.
+   */
+  var filmBehind = false
+
+  /** The film's newest picture, to copy to that layer, or null without one on a flat screen. */
+  val film: Picture?
+    get() = video.takeIf { hasPicture && placement != null }
+
+  /** A framebuffer that holds [film], and a number that changes with every new picture. */
+  val filmFramebuffer
+    get() = videoFramebuffer
+  var filmCount = 0
+    private set
+
   /** The chair the viewer points at, which is marked. */
   var marked: Int? = null
 
@@ -131,6 +184,9 @@ class Stage(private val player: MpvPlayer) {
 
   /** The bar under a floating screen: 0 hidden, 1 faint, 2 bright. */
   var handle = 0
+
+  /** A small padlock in a corner of the view: shut for true, open for false, none for null. */
+  var padlock: Boolean? = null
 
   /** How far the viewer is raised in a cinema, by nudges up and down, in metres. */
   var lift = 0f
@@ -147,6 +203,12 @@ class Stage(private val player: MpvPlayer) {
   /** Where the flat screen is, or null without one. */
   var placement: ScreenPlacement? = null
     private set
+
+  /**
+   * A web page shown where the screen is (CinemaLayout.page), or null: the screen's frame and curtains are
+   * built round it, flat as it is, with no canvas behind it.
+   */
+  var page: ScreenPlacement? = null
 
   /** Once per frame, before drawing the eyes. */
   fun update(playing: PlayingState?, settings: CinemaSettings, seconds: Float) {
@@ -178,6 +240,7 @@ class Stage(private val player: MpvPlayer) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
         target.updateMips()
         hasPicture = true
+        filmCount++
       } else player.render(sparePicture(), 1, 1, GL_SRGB8_ALPHA8)
     }
     val place =
@@ -266,8 +329,11 @@ class Stage(private val player: MpvPlayer) {
         Stereo.OverUnder -> image.set("part", 0f, second, 1f, 0.5f)
       }
       glBindTexture(GL_TEXTURE_2D, video!!.id)
-      image.set("opaque", 1f, 0f, 0f, 0f)
+      val hole = filmBehind && placement != null
+      if (hole) glDisable(GL_BLEND)
+      image.set("opaque", if (hole) 2f else 1f, 0f, 0f, 0f)
       screen.draw()
+      if (hole) glEnable(GL_BLEND)
       image.set("opaque", 0f, 0f, 0f, 0f)
     }
 
@@ -286,16 +352,65 @@ class Stage(private val player: MpvPlayer) {
       image.set("tint", 0.35f, 0.27f, 0.14f, 0.5f)
       quad.upload(beam(ray, length))
       quad.draw()
-      image.set("tint", 1f, 0.62f, 0.15f, 1f)
-      val size = 0.006f + length * 0.006f
-      quad.upload(Board(end.sub(0f, 0f, 0.004f), size, size).vertices())
+      // A small round dot, as in the Quest version. It faces the viewer, a little nearer than what
+      // it is on, and grows with distance so it looks about the same size everywhere.
+      image.set("tint", 0.92f, 0.92f, 0.92f, 0.92f)
+      glBindTexture(GL_TEXTURE_2D, disc.id)
+      val viewer = view.invert(Matrix4f()).getTranslation(Vector3f())
+      end.add(Vector3f(viewer.x, viewer.y, -viewer.z).sub(end).normalize(0.01f))
+      val size = 0.004f + length * 0.005f
+      val right = Vector3f(view.m00(), view.m10(), -view.m20())
+      val up = Vector3f(view.m01(), view.m11(), -view.m21())
+      quad.upload(grid(1, 1) { u, v -> Vector3f(end).fma((u - 0.5f) * size, right).fma((0.5f - v) * size, up) })
       quad.draw()
+      glBindTexture(GL_TEXTURE_2D, white.id)
     }
     drawControllers()
+    drawHands()
     drawHandle()
     drawMarker()
     drawJump()
+    drawPadlock(view, leftEye)
     glEnable(GL_DEPTH_TEST)
+  }
+
+  private val padlockAt = Vector3f()
+  private val padlockRight = Vector3f(1f, 0f, 0f)
+  private val padlockUp = Vector3f(0f, 1f, 0f)
+
+  /**
+   * The padlock, up and to the right of where the viewer looks, over everything: a body with a
+   * shackle, lifted out on one side when open. Both eyes draw it where the left eye put it, so it
+   * sits at a real distance.
+   */
+  private fun drawPadlock(view: Matrix4f, leftEye: Boolean) {
+    val locked = padlock ?: return
+    if (leftEye) {
+      val viewer = view.invert(Matrix4f()).getTranslation(Vector3f())
+      padlockRight.set(view.m00(), view.m10(), -view.m20())
+      padlockUp.set(view.m01(), view.m11(), -view.m21())
+      val ahead = Vector3f(-view.m02(), -view.m12(), view.m22())
+      padlockAt.set(viewer.x, viewer.y, -viewer.z).fma(0.8f, ahead).fma(0.2f, padlockRight).fma(0.14f, padlockUp)
+    }
+    val size = 0.045f
+    fun at(x: Float, y: Float) = Vector3f(padlockAt).fma(x * size, padlockRight).fma(y * size, padlockUp)
+    fun rect(x0: Float, x1: Float, y0: Float, y1: Float) {
+      quad.upload(grid(1, 1) { u, v -> at(x0 + (x1 - x0) * u, y0 + (y1 - y0) * v) })
+      quad.draw()
+    }
+    glDisable(GL_DEPTH_TEST)
+    glBindTexture(GL_TEXTURE_2D, white.id)
+    if (locked) image.set("tint", 1f, 0.77f, 0.33f, 1f) else image.set("tint", 0.94f, 0.94f, 0.94f, 0.94f)
+    rect(-0.5f, 0.5f, -0.7f, 0f)
+    val lift = if (locked) 0.2f else 0.45f
+    rect(-0.36f, -0.22f, 0f, lift)
+    rect(0.22f, 0.36f, if (locked) 0f else lift - 0.15f, lift)
+    quad.upload(grid(12, 1) { u, v ->
+      val angle = u * PI.toFloat()
+      val r = 0.22f + 0.14f * v
+      at(cos(angle) * r, lift + sin(angle) * r)
+    })
+    quad.draw()
   }
 
   /**
@@ -307,7 +422,9 @@ class Stage(private val player: MpvPlayer) {
     glEnable(GL_DEPTH_TEST)
     for (ray in controllers) {
       val way = Vector3f(ray.direction).normalize()
-      val side = Vector3f(way).cross(0f, 1f, 0f)
+      // The controller's own top when it's known, so the model rolls with the wrist and doesn't
+      // flip over when it points straight up or down.
+      val side = Vector3f(way).cross(ray.up ?: Vector3f(0f, 1f, 0f))
       if (side.length() < 0.01f) side.set(1f, 0f, 0f)
       side.normalize()
       val up = Vector3f(side).cross(way).normalize()
@@ -336,6 +453,33 @@ class Stage(private val player: MpvPlayer) {
           })
       quad.draw()
     }
+    glDisable(GL_DEPTH_TEST)
+  }
+
+  /** Dark, lit a little from above, with a pale outline, like the hands in the headset's own menus. */
+  private val shade by lazy {
+    Picture(32, 32).apply {
+      val pixels = ByteBuffer.allocateDirect(32 * 32 * 4)
+      for (down in 0 until 32) for (edge in 0 until 32) {
+        val rim = edge / 31f
+        val light = (255 * (0.30f + 0.22f * (1 - down / 31f) + 0.48f * rim * rim * rim)).toInt().toByte()
+        pixels.put(light).put(light).put(light).put(-1)
+      }
+      pixels.flip()
+      upload(pixels)
+    }
+  }
+
+  /** Bare hands. The real room shows real ones. */
+  private fun drawHands() {
+    if (hands.isEmpty() || showsRoom) return
+    glEnable(GL_DEPTH_TEST)
+    glBindTexture(GL_TEXTURE_2D, shade.id)
+    // Dimmer with the house lights, so they don't glow in front of the film.
+    val k = 0.3f + 0.4f * houseLights
+    image.set("tint", k * 0.95f, k * 0.97f, k, 1f)
+    for (i in hands.indices) handMeshes[i].draw()
+    glBindTexture(GL_TEXTURE_2D, white.id)
     glDisable(GL_DEPTH_TEST)
   }
 
@@ -466,11 +610,13 @@ class Stage(private val player: MpvPlayer) {
   private fun drawRoom(mesh: VertexBuffer, camera: Matrix4f, viewer: Vector3f) {
     val environment = settings.environment
     // An empty screen waits for the next film.
-    val place = placement ?: CinemaLayout.screen(settings, 16f / 9f)
-    val wanted = Triple(environment, place, hasPicture)
+    val place = placement ?: page ?: CinemaLayout.screen(settings, 16f / 9f)
+    // A page covers the screen as a film does, and as close to it: no canvas behind either.
+    val covered = hasPicture || (placement == null && page != null)
+    val wanted = Triple(environment, place, covered)
     if (surroundFor != wanted) {
       surroundFor = wanted
-      val model = surround(environment, place, scenes.getValue(environment), film = hasPicture)
+      val model = surround(environment, place, scenes.getValue(environment), film = covered)
       surround.upload(packed(model), model.indices)
     }
     room.use()
@@ -665,6 +811,81 @@ class Stage(private val player: MpvPlayer) {
         }
         """
 
+    /** The room for [perVertexLight], split the way quest/src/shaders/theatre.vert and .frag split it. */
+    private const val LIT_ROOM_VERTEX =
+        """
+        layout(location = 0) in vec3 position;
+        layout(location = 1) in vec3 normal;
+        layout(location = 2) in vec2 surface;
+        layout(location = 3) in vec4 baked;
+        uniform mat4 camera;
+        uniform vec4 eye;
+        uniform sampler2D film;
+        uniform vec4 screen;
+        uniform vec4 params;
+        out vec4 vPlace;
+        out vec3 vLight;
+        out vec3 vShine;
+        flat out vec3 vPaint;
+        flat out vec4 vWeave;
+        flat out int vKind;
+        flat out float vGloss;
+        out vec3 vNormal;
+        out vec4 vBaked;
+        //LIGHTING
+        void main() {
+          vec4 lit = vec4(baked.rgb * baked.rgb, baked.a);
+          vec3 toEye = eye.xyz - position;
+          float away = length(toEye);
+          toEye /= max(away, 0.001);
+          vec3 seen = seenNormal(normalize(normal), toEye, surface.x);
+          vKind = surfaceKind(surface);
+          vec4 paint = PALETTE[vKind];
+          vPlace = vec4(position, away);
+          vPaint = paint.rgb;
+          vWeave = weave(vKind);
+          vLight = metalLight(paint, roomLight(film, position, seen, lit, screen, params));
+          vShine = ownGlow(paint, surface.y, params);
+          vNormal = seen;
+          vBaked = lit;
+          // On polished surfaces, reflections worked out at the corners would show up as triangles.
+          vGloss = paint.a >= 0.7 ? paint.a : 0.0;
+          if (vGloss == 0.0) {
+            vShine += reflections(film, position, seen, toEye, paint.a, paint.rgb, lit, screen, params, 0.55);
+          }
+          gl_Position = camera * vec4(position, 1.0);
+        }
+        """
+
+    private const val LIT_ROOM_FRAGMENT =
+        """
+        in vec4 vPlace;
+        in vec3 vLight;
+        in vec3 vShine;
+        flat in vec3 vPaint;
+        flat in vec4 vWeave;
+        flat in int vKind;
+        flat in float vGloss;
+        in vec3 vNormal;
+        in vec4 vBaked;
+        uniform vec4 eye;
+        uniform sampler2D film;
+        uniform vec4 screen;
+        uniform vec4 params;
+        out vec4 outColor;
+        //LIGHTING
+        void main() {
+          vec3 albedo = material(vKind, vWeave, vPaint, vPlace.xyz, vPlace.w);
+          vec3 shine = vShine;
+          if (vGloss > 0.0) {
+            vec3 toEye = normalize(eye.xyz - vPlace.xyz);
+            shine += reflections(
+                film, vPlace.xyz, normalize(vNormal), toEye, vGloss, vPaint, vBaked, screen, params, 0.12);
+          }
+          outColor = vec4(exposed(albedo * vLight + shine), 1.0);
+        }
+        """
+
     private const val IMAGE_VERTEX =
         """
         layout(location = 0) in vec3 position;
@@ -693,6 +914,7 @@ class Stage(private val player: MpvPlayer) {
           outColor = textureGrad(picture, uv, dFdx(vUv), dFdy(vUv)) * tint;
           if (opaque.x > 0.5) outColor.a = 1.0;
           if (outColor.a < 0.004) discard;
+          if (opaque.x > 1.5) outColor = vec4(0.0);
         }
         """
 

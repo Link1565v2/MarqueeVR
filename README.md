@@ -1,13 +1,20 @@
-# Marquee VR
+<p align="center"><img src="branding/stormlight-logo.png" alt="StormLight" width="480"></p>
+
+# StormLight
+
+StormLight was called Marquee VR until December 2026, which is why its settings folder and source code still carry that name.
 
 Watch your Plex library in a virtual cinema. There are two versions with the same screens and features:
 
 - **Quest**: runs on the headset by itself. Install it with SideQuest.
 - **PC**: runs on Windows with SteamVR, for Valve Index and other PC headsets.
 
+With no headset there is still a way in: the PC version works with a mouse and keyboard, and **StormLight** for Android
+phones and tablets has the same menus and plays the film full screen (see [Phones and tablets](#phones-and-tablets-early)).
+
 This is an unofficial app and isn't connected with Plex.
 
-Marquee VR is free software under the [AGPL-3.0](LICENSE): if you run a changed Marquee VR for other people (a room server, say), offer them its source too.
+StormLight is free software under the [AGPL-3.0](LICENSE): if you run a changed StormLight for other people (a room server, say), offer them its source too.
 
 ## What it does
 
@@ -26,8 +33,8 @@ Marquee VR is free software under the [AGPL-3.0](LICENSE): if you run a changed 
 - The film lights the cinema in its own colours, spills onto the curtains and reflects in shiny surfaces. The house lights go down when it starts.
 - Change the screen's size and curve.
 - Type in the headset: **Search** and joining a room by its code show keys to point at under the page, on Quest and in PC VR.
-- **StormAmp**, from the menu (Quest and PC): your StormAmp music player and its visualisers on the big screen, with no second sign-in. Marquee VR finds every StormAmp on your home network (or type an address, such as a friend's https one), then asks once for each whether to connect as your Plex account. With several, the StormAmp item opens the one for the Plex server you have open, and lists the rest to switch to. Only after you say yes does it hand StormAmp your Plex sign-in, over https or on your home network only. StormAmp checks it as its own Plex sign-in does and keeps its own sign-in instead. **Back to Marquee VR**, B or Y, or Esc on PC comes back; the music keeps playing. **Disconnect** beside each StormAmp signs out of that one, and StormAmp's owner can sign it out under Services › Marquee VR. Its text boxes use the same keys. Needs a StormAmp from 22 December 2026 or later, with **Allow Sign-In From Marquee VR** turned on by its owner under Services › Marquee VR (it starts off).
-- Choose which libraries show with **Libraries**, at the bottom of the menu beside **Change**: tick or untick each film, TV or photo library on the server. Hidden ones stay out of Home and Search too. Photo libraries start unticked and, once ticked, show their videos (not the pictures). Remembered for each server.
+- **StormAmp**, from the menu: your StormAmp music player and its visualisers on the big screen, with no second sign-in. StormLight finds every StormAmp on your home network (or type an address, such as a friend's https one), then asks once for each whether to connect as your Plex account. With several, the StormAmp item opens the one for the Plex server you have open, and lists the rest to switch to. Only after you say yes does it hand StormAmp your Plex sign-in, over https or on your home network only. StormAmp checks it as its own Plex sign-in does and keeps its own sign-in instead. **Back to StormLight**, B or Y, or Esc on PC comes back; the music keeps playing. **Disconnect** beside each StormAmp signs out of that one, and StormAmp's owner can sign it out under Services › StormLight. Its text boxes use the same keys. Needs a StormAmp from 22 December 2026 or later, with **Allow Sign-In From StormLight** turned on by its owner under Services › StormLight (it starts off).
+- Choose which libraries show with **Settings › Libraries**: tick or untick each film, TV or photo library on the server. Hidden ones stay out of Home and Search too. Photo libraries start unticked and, once ticked, show their videos (not the pictures). Remembered for each server.
 - Pick the menus' colour under **Menu colour** in the menu: ten swatches, or your own from a shade square, a hue bar or its #hex. Plex orange unless you pick another. Each device keeps its own.
 - 3D films (side by side, over/under) and 180°/360° video, recognised from the file name.
 - Audio tracks, subtitles, skip intro and credits, and next episode.
@@ -39,20 +46,47 @@ Marquee VR is free software under the [AGPL-3.0](LICENSE): if you run a changed 
 1. Turn on developer mode for the headset in the Meta Horizon phone app.
 2. Install [SideQuest](https://sidequestvr.com/setup-howto) on your computer and connect the headset by USB. Put the
    headset on and allow USB debugging.
-3. In SideQuest, choose **Install APK file from folder** and pick `MarqueeVR-Quest-0.1.0.apk`.
-4. On the headset, open the app library, filter by **Unknown sources**, and start **Marquee VR**.
+3. In SideQuest, choose **Install APK file from folder** and pick `StormLight-Quest-0.1.0.apk`.
+4. On the headset, open the app library, filter by **Unknown sources**, and start **StormLight**.
+
+### Other standalone headsets (early)
+
+`StormLight-OpenXR-0.1.0.apk` is a second Android version that uses standard OpenXR instead of Meta's SDK, so it can run
+on other standalone headsets with an OpenXR runtime, such as Pico or Android XR headsets. It draws the same cinemas as
+the PC version and installs beside the Meta version as **StormLight (OpenXR)**. It's early: it plays films on a Quest 2 at full frame
+rate, but hasn't been tried on another headset. On a Quest, use the Meta version. Bare hands work where the headset
+offers them through OpenXR: pinch to select, pinch with the middle finger to show or hide the player bar (or go back in the menu), and pinch with both hands to
+resize a floating screen. If a film's picture doesn't show, switch **Sharper picture** off under **Picture** on the player bar.
+
+### Phones and tablets (early)
+
+`StormLight-Phone-0.1.0.apk` is for someone with no headset and no PC: an Android phone or tablet (Android 10 or newer).
+It installs as **StormLight**, beside the headset versions. There is no cinema in it: the menus are the same ones, laid out
+for a small screen, and a film fills the screen, turned sideways. Tap the film to show or hide the player bar, which has
+seeking, skipping, quality, and the audio and subtitle choices; the back button stops the film. Sign in with the code
+as on the headsets: **Open plex.tv/link** opens the page on the same phone.
+
+**Watch together** works from a phone: host a room or join one, and talk. There's no cinema to sit in, so you watch
+the film and hear the others, and they see you sitting still in a seat. Android asks for the microphone the first
+time; say no and you can still listen. A phone that hosts runs the room only while the app is open. Leave the app as
+a guest and your film closes; come back and it picks the room's film up again.
+
+It's early. It has only been run on Android emulators against the stand-in Plex server (two of them watching
+together), not on a real phone or a real Plex server, and nobody has yet heard a voice through it. StormAmp, the
+cinemas, seats and snacks aren't in it, 3D files show both halves side by
+side, and HDR films haven't been tried (if one looks wrong, switch **Convert HDR on the server** on under **Picture**).
 
 ## Install on PC
 
-1. Run `MarqueeVR-Setup-0.1.0.exe`. It installs for your Windows user only (no administrator needed), into
-   `%LOCALAPPDATA%\Programs\Marquee VR` unless you choose somewhere else. Windows may say it "protected your PC"
+1. Run `StormLight-Setup-0.1.0.exe`. It installs for your Windows user only (no administrator needed), into
+   `%LOCALAPPDATA%\Programs\StormLight` unless you choose somewhere else. Windows may say it "protected your PC"
    because the setup isn't signed: choose **More info**, then **Run anyway**.
 2. For the Index, start SteamVR and make it the active OpenXR runtime (SteamVR settings > OpenXR).
-3. Open **Marquee VR** from the Start menu or the desktop.
+3. Open **StormLight** from the Start menu or the desktop.
 
-Marquee VR lives by the clock: its icon's menu opens the cinema (so does double-clicking the icon, or starting
-Marquee VR again), shows whether it's passing friends on to a room in the house, and has **Start with Windows**
-and **Quit Marquee VR**. Messages go to `%APPDATA%\MarqueeVR\log.txt` and `tray-log.txt`.
+StormLight lives by the clock: its icon's menu opens the cinema (so does double-clicking the icon, or starting
+StormLight again), shows whether it's passing friends on to a room in the house, and has **Start with Windows**
+and **Quit StormLight**. Messages go to `%APPDATA%\MarqueeVR\log.txt` and `tray-log.txt`.
 
 If the cinema is open on the monitor and SteamVR starts (a headset switched on or plugged in), the cinema moves
 into the headset by itself, unless **Use a VR headset** is unticked. Leaving the headset from SteamVR's menu
@@ -66,7 +100,7 @@ plugged in, and Automatic otherwise.
 
 ### Without a headset
 
-Marquee VR works on a plain PC with a mouse and keyboard, in the same cinemas, and can join rooms like anyone
+StormLight works on a plain PC with a mouse and keyboard, in the same cinemas, and can join rooms like anyone
 else: friends see you in your seat, hear you, and see what you throw. Without a headset the cinema opens in a
 window. To stop it looking for one at all (which starts SteamVR on PCs that have it), untick **Use a VR headset**
 in the tray icon's menu.
@@ -80,30 +114,40 @@ in the tray icon's menu.
 | Space, J, L | Play or pause, skip back 10 seconds or ahead 30 |
 | Middle-drag, wheel | Move and resize a floating screen |
 | M | Mute or unmute your microphone in a room |
+| F | Just the film, full screen, with no cinema around it; F again for the cinema |
 | F11 or Alt+Enter | Full screen; Home looks straight ahead |
 | F5 | Look for a VR headset after all |
 | F1 | Show or hide the controls card, which also appears the first time |
 
+**Just the film.** To watch like in any video player, press **F** during a film, or the full-screen button on the
+player bar (beside the arrow that hides the bar). The film fills the monitor, with black bars where its shape
+differs, and the window goes full screen if it wasn't. The player bar, seeking, subtitles and the audio and
+subtitle choices work as before: click the film or middle-click for the bar, right-click or Esc to put it away.
+F or the same button brings the cinema back, and the choice is remembered for the next film. The menus still
+open in the cinema, 180° and 360° films stay as they are, and seats, snacks and moving the screen wait until the
+cinema is back. In a room, friends still see you in your seat. This is for the monitor only: in a headset the
+button isn't offered.
+
 The microphone and speakers are Windows' default ones.
 
 To remove it, use **Installed apps** in Windows Settings. Your Plex sign-in and settings stay in
-`%APPDATA%\MarqueeVR` in case you install it again. `MarqueeVR-PC-0.1.0.zip` is the same app without an installer:
-unzip it and run `MarqueeVR.exe`.
+`%APPDATA%\MarqueeVR` in case you install it again. `StormLight-PC-0.1.0.zip` is the same app without an installer:
+unzip it and run `StormLight.exe`.
 
 ### From Steam or Virtual Desktop
 
-The setup can add Marquee VR to Steam for you, ticked by default when Steam is installed: in the library and
+The setup can add StormLight to Steam for you, ticked by default when Steam is installed: in the library and
 the VR library, with `--play` as its launch option and artwork of its own. Steam reads its library only as it
 starts, so the setup offers to restart it. Uninstalling takes it out again.
 
-Started with `--play`, MarqueeVR.exe opens the cinema with the headset, even if **Use a VR headset** is unticked
+Started with `--play`, StormLight.exe opens the cinema with the headset, even if **Use a VR headset** is unticked
 in the tray, and keeps running until the cinema closes, so Steam shows it as playing. Once it's in Steam's
 library, opening the cinema from the tray or a shortcut goes through Steam too, while Steam is running and the
 headset is in use, so Steam always knows it's on. To add it by hand instead, use **Add a Non-Steam Game** on
-`MarqueeVR.exe` (in `%LOCALAPPDATA%\Programs\Marquee VR`), put `--play` in its **Launch Options** and tick
+`StormLight.exe` (in `%LOCALAPPDATA%\Programs\StormLight`), put `--play` in its **Launch Options** and tick
 **Include in VR Library**.
 
-A Quest works through Steam Link, Virtual Desktop or Quest Link. Marquee uses whichever OpenXR runtime Windows
+A Quest works through Steam Link, Virtual Desktop or Quest Link. StormLight uses whichever OpenXR runtime Windows
 has active: SteamVR, Virtual Desktop's own VDXR, or Meta's, so set the one you stream with as active.
 
 ### Passthrough on Index
@@ -114,22 +158,26 @@ still a beta, so read its notes first. With it installed, **Passthrough** appear
 
 ## Controls
 
+These are the usual controller buttons. **Settings › Controller buttons** changes what each one does, for each hand.
+The player bar hides by itself after 6 seconds; **Settings › Player bar** changes the time or keeps it up.
+
 | Action | Quest and Index controllers | PC keyboard and mouse |
 | --- | --- | --- |
 | Select | Trigger | Left click |
-| Show the player bar | A or X (hand tracking: pinch at nothing) | Middle click (again to hide it) |
+| Show the player bar | A or X (hand tracking: pinch with the middle finger, again to hide it) | Middle click (again to hide it) |
+| Lock bare hands, so gestures do nothing | Hold a middle-finger pinch for a second, again to unlock. Or Hand gestures in the settings. Menus can still be pressed, and snacks picked up and thrown | |
 | Hide the jump line, then the player bar, or go back | B or Y, or the arrow next to the × | Right click, Esc, or the arrow |
 | Play or pause | Button on the player bar | Space |
 | Back 10 s, forward 30 s | Buttons on the player bar | Left, right |
 | Scroll menus | Point at them, stick up or down | Wheel |
-| Turn the view a little | Stick left or right (10 degrees a push) | W A S D, or the arrow keys |
+| Turn the view a little | Stick left or right (10 degrees a push). Bare hands: swipe your thumb left or right along your index finger, or pinch at nothing and pull sideways | W A S D, or the arrow keys |
 | Look a little higher or lower | Left stick up or down: a floating screen tilts. On PC the whole cinema tilts too (the Quest can't tilt a cinema). Over a menu it scrolls instead | W S, or up and down |
 | Sit a little higher or lower | Right stick up or down | - |
 | Move the screen (Black void, Passthrough) | Point at the bar under the screen, hold the grip and point | Drag with the middle button |
 | Resize the screen (Black void, Passthrough) | While holding the bar, stick up or down. Or "Screen size" on the player bar | The wheel, or "Screen size" on the player bar |
-| Sit somewhere else (cinemas) | Point at a seat until it's marked, then trigger. Or Front, Middle, Back in the settings | Point and click |
+| Sit somewhere else (cinemas) | Point at a seat until it's marked, then trigger (the first pull brings the mark back when it has rested). Bare hands: pinch and hold, point, let go; or a quick pinch on a marked seat. Or Front, Middle, Back in the settings | Point and click |
 | Watch with friends | **Watch together** in the menu | Same |
-| Throw tomatoes or popcorn (cinemas) | Reach into the bowl or tub beside you, hold the grip, let go to throw | Not with a mouse |
+| Throw tomatoes or popcorn (cinemas) | Reach into the bowl or tub beside you, hold the grip (bare hands: pinch or make a fist), swing and let go. Look where you want it to land: throws are helped that way | Not with a mouse |
 | Face the screen again | Quest: hold the Meta button. PC: hold B or Y | F11 |
 | Look around | Turn your head | Drag with the right button |
 
@@ -144,7 +192,7 @@ by playing a touch faster or slower; bigger ones jump to the right place.
 
 **Guests must be on the host's Plex server.** Each guest streams the film from it with their own Plex account, so
 the host shares their library with each guest in Plex first (Plex settings > Manage Library Access), and guests
-sign in to Marquee VR as themselves. The room checks this when someone joins: knowing the code isn't enough. The
+sign in to StormLight as themselves. The room checks this when someone joins: knowing the code isn't enough. The
 guest's app hands the host's app its access token for that one server, the host's app asks its own Plex server
 whether the token is good, and then forgets it. Anyone the server doesn't know is turned away.
 
@@ -173,9 +221,9 @@ can't get in.
 
 Nothing to read out or type, after a friend's first visit:
 
-- **The first time**, a friend joins with your address and the room code. Their Marquee VR then remembers your
+- **The first time**, a friend joins with your address and the room code. Their StormLight then remembers your
   house (up to five houses).
-- **After that**, whenever their Marquee VR is open and not in a room, it quietly checks in with the houses it
+- **After that**, whenever their StormLight is open and not in a room, it quietly checks in with the houses it
   knows. Rooms open there show under **Open now** on their Watch together page, with a **Join** button.
 - **To invite someone**, press their name under **Invite** on your Watch together page while hosting. The list is
   everyone your Plex library is shared with, straight from Plex. A banner pops up in their headset wherever they
@@ -198,11 +246,11 @@ A PC can stand in front of every room in the house, so nginx or your router only
   can't take over. A room's announcement is only trusted to name an address when it comes from the PC itself.
 - If nobody is hosting, friends are told "Nobody is hosting a room there right now."
 
-This runs whenever Marquee VR is by the clock on the PC, even with the cinema closed; with **Start with Windows**
+This runs whenever StormLight is by the clock on the PC, even with the cinema closed; with **Start with Windows**
 it's always there. Open the cinema once and sign in first, so it knows your Plex server. If the PC hosts a room
 itself, the room uses port 8792 and the tray passes friends on to it.
 
-The first time, Windows Firewall asks whether "OpenJDK Platform binary" (Marquee VR's Java) may use the network.
+The first time, Windows Firewall asks whether "OpenJDK Platform binary" (StormLight's Java) may use the network.
 Allow it, or the PC can't hear the headset and friends can't get in. Private networks are enough.
 
 ### nginx and Cloudflare
@@ -231,7 +279,7 @@ Give that PC a fixed address in your router (a DHCP reservation) or in Windows.
 ### Talking
 
 The microphone is on when you're in a room and can be switched off on the Watch together page. Nothing is sent
-until you speak. The Quest asks for permission the first time. On PC, Marquee VR uses Windows' default microphone
+until you speak. The Quest asks for permission the first time. On PC, StormLight uses Windows' default microphone
 and speakers; with SteamVR running that's usually the headset's own. Headphones stop others hearing the film
 through your microphone.
 
@@ -269,25 +317,42 @@ You need JDK 17 or newer, the Android SDK (platform 34) and NDK 27.0.12077973.
 ./gradlew :desktop:packageApp
 ```
 
-The APK ends up in `quest/build/outputs/apk/release` and the PC app in `desktop/build/MarqueeVR`. The release APK is
+```powershell
+./gradlew :xr:assembleRelease
+```
+
+The phone and tablet version is `./gradlew :phone:assembleRelease`.
+
+The APKs end up in `quest/build/outputs/apk/release`, `xr/build/outputs/apk/release` and
+`phone/build/outputs/apk/release`, and the PC app in
+`desktop/build/StormLight`. The release APK is
 signed with your local debug key, so use your own key before giving it to other people. An update only installs over an
 app signed with the same key.
 
 | Folder | Contents |
 | --- | --- |
 | `core` | Plex, playback decisions, cinema shape, app behaviour. No headset code. |
-| `ui` | Screens shared by both versions |
+| `ui` | Screens shared by every version |
+| `scene` | The cinema drawing shared by the PC and OpenXR versions (OpenGL through a small shim) |
 | `quest` | Quest app (Meta Spatial SDK, ExoPlayer) |
 | `desktop` | PC app (OpenXR, OpenGL, libmpv) |
+| `xr` | Android app for any OpenXR headset (OpenXR loader, OpenGL ES, ExoPlayer) |
+| `phone` | Android app for phones and tablets: the menus and the film full screen, no cinema. Uses `xr`'s player files |
 | `tools` | A stand-in Plex server and scripts for testing |
 
 To test without a Plex account, run `python tools/fake_plex.py <folder for test films> 8799` (needs ffmpeg) and start
 the PC app with `--account http://127.0.0.1:8799/api/v2 --data <settings folder>`.
 
+### The artwork
+
+The logo is `branding/stormlight-mark.svg`: StormAmp's S and lightning bolt on a cinema screen. Every icon and the logo in the
+menus are drawn from it by `java tools/MakeBrand.java`, run from this folder with any Java 17 or newer on Windows (the name
+is set in Impact, which comes with Windows). Change the SVG, run it again, and build.
+
 ### The Windows setup
 
-After `.\gradlew :desktop:packageApp`, run `desktop\installer\make-setup.ps1`. It builds `MarqueeVR.exe` and
-`dist\MarqueeVR-Setup-0.1.0.exe` with the C# compiler that comes with Windows, so nothing else is needed.
+After `.\gradlew :desktop:packageApp`, run `desktop\installer\make-setup.ps1`. It builds `StormLight.exe` and
+`dist\StormLight-Setup-0.1.0.exe` with the C# compiler that comes with Windows, so nothing else is needed.
 
 ## Other people's work
 

@@ -1,5 +1,10 @@
 package app.marqueevr.desktop
 
+import app.marqueevr.cinema.PadButton
+import app.marqueevr.cinema.PadMap
+import app.marqueevr.scene.HandInput
+import app.marqueevr.scene.*
+
 import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -19,20 +24,6 @@ import org.lwjgl.system.windows.User32.GetDC
 
 class HeadsetException(message: String) : Exception(message)
 
-/** One controller: where it points, what is held, and what was pressed since the last frame. */
-class HandInput {
-  var ray: Ray? = null
-  var select = false
-  var selectPressed = false
-  var back = false
-  var backChanged = false
-  var main = false
-  var mainPressed = false
-  var grip = false
-  var x = 0f
-  var y = 0f
-}
-
 /** A headset through OpenXR, which works with SteamVR and other PC runtimes. */
 class Headset(window: Long) {
   private val instance: XrInstance
@@ -42,10 +33,8 @@ class Headset(window: Long) {
   private val eyes: List<Eye>
   private val actions: XrActionSet
   private val aims: List<XrSpace>
-  private lateinit var select: XrAction
-  private lateinit var main: XrAction
-  private lateinit var back: XrAction
-  private lateinit var grip: XrAction
+  /** One for each [PadButton], in order. What they do is up to [pads]. */
+  private lateinit var buttons: List<XrAction>
   private lateinit var stick: XrAction
   private lateinit var aim: XrAction
   private val hands = LongArray(2)
@@ -68,7 +57,14 @@ class Headset(window: Long) {
   var lost = false
     private set
 
-  val input = List(2) { HandInput() }
+  /** Set when the VR software told the app to leave (Exit VR in its menu), rather than failing. */
+  var exiting = false
+    private set
+
+  val input = List(2) { HandInput(it) }
+
+  /** What the controllers' buttons do. */
+  var pads = PadMap()
 
   /** Where the viewer's head is and which way it looks, in the cinema, as of this frame. */
   var viewerHead: app.marqueevr.party.Head? = null
@@ -92,16 +88,21 @@ class Headset(window: Long) {
   init {
     MemoryStack.stackPush().use { stack ->
       instance = createInstance(stack)
+      var made = emptyList<Eye>()
       try {
         findSystem(stack)
         session = createSession(stack, window)
         local = space(stack, XR_REFERENCE_SPACE_TYPE_LOCAL)
         head = space(stack, XR_REFERENCE_SPACE_TYPE_VIEW)
-        eyes = createEyes(stack)
+        made = createEyes(stack)
+        eyes = made
         actions = createActions(stack)
         aims = hands.map { aimSpace(stack, it) }
-      } catch (e: HeadsetException) {
-        xrDestroyInstance(instance)
+      } catch (e: Throwable) {
+        // Whatever went wrong, nothing is left behind: the eyes' pictures are this app's to delete,
+        // and everything the VR software made goes with the instance.
+        made.forEach { runCatching { release(it) } }
+        runCatching { xrDestroyInstance(instance) }
         throw e
       }
     }
@@ -128,9 +129,9 @@ class Headset(window: Long) {
 
     val app =
         XrApplicationInfo.calloc(stack)
-            .applicationName(stack.UTF8("Marquee VR"))
+            .applicationName(stack.UTF8("StormLight"))
             .applicationVersion(1)
-            .engineName(stack.UTF8("Marquee VR"))
+            .engineName(stack.UTF8("StormLight"))
             .apiVersion(XR_MAKE_VERSION(1, 0, 34))
     val info =
         XrInstanceCreateInfo.calloc(stack)
@@ -211,7 +212,20 @@ class Headset(window: Long) {
     if ((0 until count[0]).none { formats[it] == GL_SRGB8_ALPHA8.toLong() }) {
       throw HeadsetException("The headset doesn't offer a colour format this app can use.")
     }
-    return List(2) { createEye(stack, views[it]) }
+    val made = ArrayList<Eye>()
+    try {
+      repeat(2) { made += createEye(stack, views[it]) }
+    } catch (e: Throwable) {
+      made.forEach { runCatching { release(it) } } // (the first eye, when the second fails)
+      throw e
+    }
+    return made
+  }
+
+  /** Frees an eye's pictures in OpenGL. Its images in the VR software go with the session. */
+  private fun release(eye: Eye) {
+    eye.target.delete()
+    glDeleteFramebuffers(eye.framebuffers)
   }
 
   private fun createEye(stack: MemoryStack, view: XrViewConfigurationView): Eye {
@@ -268,10 +282,13 @@ class Headset(window: Long) {
       return XrAction(handle[0], set)
     }
     aim = action("aim", "Point", XR_ACTION_TYPE_POSE_INPUT)
-    select = action("select", "Select", XR_ACTION_TYPE_BOOLEAN_INPUT)
-    main = action("main", "Show controls", XR_ACTION_TYPE_BOOLEAN_INPUT)
-    back = action("back", "Back, or hold to recentre", XR_ACTION_TYPE_BOOLEAN_INPUT)
-    grip = action("grip", "Hold to move the screen", XR_ACTION_TYPE_BOOLEAN_INPUT)
+    // The names from before the buttons could be changed, which SteamVR's own bindings go by.
+    val select = action("select", "Trigger", XR_ACTION_TYPE_BOOLEAN_INPUT)
+    val grip = action("grip", "Grip", XR_ACTION_TYPE_BOOLEAN_INPUT)
+    val main = action("main", "Lower button", XR_ACTION_TYPE_BOOLEAN_INPUT)
+    val back = action("back", "Upper button", XR_ACTION_TYPE_BOOLEAN_INPUT)
+    val press = action("stick_press", "Stick, pressed in", XR_ACTION_TYPE_BOOLEAN_INPUT)
+    buttons = listOf(select, grip, main, back, press)
     stick = action("stick", "Scroll and resize", XR_ACTION_TYPE_VECTOR2F_INPUT)
 
     suggest(
@@ -283,6 +300,7 @@ class Headset(window: Long) {
         // Force, because fingers rest on the grip of these.
         grip to "squeeze/force",
         stick to "thumbstick",
+        press to "thumbstick/click",
     )
     suggest(
         "oculus/touch_controller",
@@ -292,6 +310,7 @@ class Headset(window: Long) {
         back to "y/click|b/click",
         grip to "squeeze/value",
         stick to "thumbstick",
+        press to "thumbstick/click",
     )
     suggest(
         "htc/vive_controller",
@@ -300,6 +319,7 @@ class Headset(window: Long) {
         back to "menu/click",
         grip to "squeeze/click",
         stick to "trackpad",
+        press to "trackpad/click",
     )
     suggest(
         "microsoft/motion_controller",
@@ -308,6 +328,7 @@ class Headset(window: Long) {
         back to "menu/click",
         grip to "squeeze/click",
         stick to "thumbstick",
+        press to "thumbstick/click",
     )
     suggest(
         "khr/simple_controller",
@@ -414,7 +435,10 @@ class Headset(window: Long) {
         running = false
         xrEndSession(session)
       }
-      XR_SESSION_STATE_EXITING,
+      XR_SESSION_STATE_EXITING -> {
+        exiting = true
+        lost = true
+      }
       XR_SESSION_STATE_LOSS_PENDING -> lost = true
     }
   }
@@ -583,18 +607,10 @@ class Headset(window: Long) {
         }
     for (i in 0..1) {
       val hand = input[i]
-      fun held(action: XrAction) = live && button(stack, action, hands[i])
-
-      val select = held(this.select)
-      hand.selectPressed = select && !hand.select
-      hand.select = select
-      val main = held(this.main)
-      hand.mainPressed = main && !hand.main
-      hand.main = main
-      val back = held(this.back)
-      hand.backChanged = back != hand.back
-      hand.back = back
-      hand.grip = held(this.grip)
+      // Nothing is held while another app has the controllers (SteamVR's menu, say).
+      hand.hold(
+          if (live) PadButton.entries.filter { button(stack, buttons[it.ordinal], hands[i]) }.sumOf { it.bit } else null,
+          pads)
 
       val value = XrActionStateVector2f.calloc(stack).`type$Default`()
       val info = request(stack, stick, hands[i])
@@ -608,9 +624,11 @@ class Headset(window: Long) {
             val matrix = Matrix4f(world).mul(pose)
             val origin = matrix.transformPosition(Vector3f())
             val direction = matrix.transformDirection(Vector3f(0f, 0f, -1f)).normalize()
+            val up = matrix.transformDirection(Vector3f(0f, 1f, 0f)).normalize()
             Ray(
                 Vector3f(origin.x, origin.y, -origin.z),
                 Vector3f(direction.x, direction.y, -direction.z),
+                Vector3f(up.x, up.y, -up.z),
             )
           }
     }

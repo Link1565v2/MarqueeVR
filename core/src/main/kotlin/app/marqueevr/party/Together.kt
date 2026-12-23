@@ -181,8 +181,14 @@ class Together(
   private var loop: Job? = null
   private var name = "Guest"
 
+  /** The Plex server this room showed it wanted (joining), which is the only one its films may come from. */
+  @Volatile private var roomMachine: String? = null
+  /** The code this app joined with, which its proof to the room is tied to. */
+  @Volatile private var joinCode = ""
+
   // Following the host.
   private var opening: String? = null
+  private var openingAt = 0L
   private var apartKey: String? = null
   private var switching = false
   private var lastSeek = 0L
@@ -234,11 +240,15 @@ class Together(
     scope.launch {
       fun open(at: Int) =
           try {
-            Relay(at, code, key, machine = machine, bindAddress = adapter?.address, verify = { token ->
-              val ok = runBlocking(Dispatchers.IO) { model.serverAccepts(token) }
-              // plex.tv tells the owner each person's token for the server, so it knows who this is.
-              Relay.Verdict(ok, if (ok) shares.find { it.token.isNotEmpty() && it.token == token }?.name else null)
-            })
+            Relay(
+                at, code, key, machine = machine, bindAddress = adapter?.address,
+                verify = { token ->
+                  val ok = runBlocking(Dispatchers.IO) { model.serverAccepts(token) }
+                  // plex.tv tells the owner each person's token for the server, so it knows who this is.
+                  Relay.Verdict(ok, if (ok) shares.find { it.token.isNotEmpty() && it.token == token }?.name else null)
+                },
+                ownToken = { model.server?.takeIf { it.machineId == machine }?.token },
+            )
           } catch (e: IOException) {
             null
           }
@@ -255,8 +265,15 @@ class Together(
         if (_state.value.forwarding) startForwarding()
         return@launch
       }
+      // Left again while the room was starting: it isn't wanted any more.
+      if (_state.value.mode != RoomMode.Connecting) {
+        started.close()
+        return@launch
+      }
       relay = started
-      announcer = runCatching { Announcer(started.port, machine, adapter?.address) }.getOrNull()
+      announcer = runCatching {
+        model.plexAccountToken()?.let { Announcer(started.port, machine, adapter?.address, RoomAnnounce.key(it)) }
+      }.getOrNull()
       shareJob = scope.launch {
         while (true) {
           val list = model.sharedUsers()
@@ -306,7 +323,14 @@ class Together(
           writeUTF(key)
           writeUTF(name)
         }
-    connection = RoomConnection(client, url, hello, ::received, ::closed)
+    joinCode = code
+    roomMachine = null
+    connection =
+        try {
+          RoomConnection(client, url, hello, ::received, ::closed)
+        } catch (_: IllegalArgumentException) {
+          return end("That address doesn't look right.")
+        }
   }
 
   fun leave() = end(null)
@@ -330,6 +354,7 @@ class Together(
     opening = null
     apartKey = null
     sentKey = null
+    roomMachine = null
     me = -1
     hostId = -1
     if (speed != 1f) {
@@ -377,15 +402,48 @@ class Together(
     join(room.address, room.code)
   }
 
-  private fun houses(): List<String> =
-      store.get(KEY_HOUSES).orEmpty().split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+  /**
+   * Friends' houses, each with the Plex server its room showed it wanted when this app joined there
+   * (after a tab; none for a house remembered before that was kept).
+   */
+  private fun housesKept(): List<Pair<String, String?>> =
+      store.get(KEY_HOUSES).orEmpty().split('\n').map { it.trim() }.filter { it.isNotEmpty() }.map {
+        it.substringBefore('\t') to it.substringAfter('\t', "").ifEmpty { null }
+      }
 
-  /** Remembers a friend's house once a room there let this app in, to check in on it later. */
-  private fun rememberHouse(address: String) {
+  private fun houses(): List<String> = housesKept().map { it.first }
+
+  /**
+   * Remembers a friend's house once a room there let this app in, to check in on it later, with
+   * the Plex server ([machine]) it asked about.
+   */
+  private fun rememberHouse(address: String, machine: String?) {
     if (address.isBlank()) return
-    val list = (listOf(address.trim()) + houses().filter { !it.equals(address.trim(), ignoreCase = true) }).take(MAX_HOUSES)
-    store.set(KEY_HOUSES, list.joinToString("\n"))
+    val kept = housesKept().filter { !it.first.equals(address.trim(), ignoreCase = true) }
+    val list = (listOf(address.trim() to machine) + kept).take(MAX_HOUSES)
+    store.set(KEY_HOUSES, list.joinToString("\n") { (house, server) -> if (server == null) house else "$house\t$server" })
   }
+
+  /**
+   * What to say when a room asks this app to show it can use Plex server [machine], or null to say
+   * nothing. A room is whoever answers at an address, so it is told as little as will do:
+   * - the account's own server never has its token sent, only proof of knowing it ([nonce] needed);
+   * - a check-in nobody started ([house] set) answers only for the server that house's room asked
+   *   about when this app joined it, and only where nobody on the way can read the answer.
+   */
+  private suspend fun plexAnswer(machine: String, nonce: ByteArray?, code: String, url: String, house: String?): ByteArray? {
+    if (house != null) {
+      val kept = housesKept().firstOrNull { it.first.equals(house, ignoreCase = true) }?.second
+      if (kept == null || kept != machine) return null
+    }
+    val (token, owned) = withContext(Dispatchers.IO) { model.serverAccess(machine) } ?: return null
+    if (owned) return nonce?.let { Wire.write(Wire.PROOF) { write(Wire.proof(token, it, code)) } }
+    if (house != null && !RoomAddress.guarded(url)) return null
+    return Wire.write(Wire.PLEX) { writeUTF(token) }
+  }
+
+  private fun java.io.DataInputStream.nonce(): ByteArray? =
+      if (available() >= Wire.NONCE) ByteArray(Wire.NONCE).also { readFully(it) } else null
 
   private fun startLooking() {
     for (house in houses()) {
@@ -421,9 +479,16 @@ class Together(
                 when (message[0].toInt()) {
                   Wire.NEED_PLEX -> {
                     val machine = input.readUTF()
+                    val nonce = input.nonce()
                     scope.launch {
-                      val token = withContext(Dispatchers.IO) { model.serverToken(machine) }
-                      if (token == null) looking.close() else looking.send(Wire.write(Wire.PLEX) { writeUTF(token) })
+                      val answer = plexAnswer(machine, nonce, "", url, house = address)
+                      if (answer != null) looking.send(answer)
+                      else {
+                        // Closing it here isn't told back, so say it's over: the next look comes later.
+                        turnedAway = true
+                        looking.close()
+                        ended.complete(null)
+                      }
                     }
                   }
                   Wire.ROOM -> {
@@ -500,12 +565,15 @@ class Together(
           val adapter = RoomAddress.adapters().find { it.name == _state.value.adapter }
           forwarder =
               try {
-                RoomForwarder(Relay.DEFAULT_PORT, { model.serverId ?: store.get(KEY_SERVER) }, adapter?.address)
+                RoomForwarder(
+                    Relay.DEFAULT_PORT, { model.serverId ?: store.get(KEY_SERVER) }, adapter?.address,
+                    key = { model.plexAccountToken()?.let(RoomAnnounce::key) },
+                )
               } catch (e: IOException) {
                 null
               }
           val problem =
-              if (forwarder == null) "Port ${Relay.DEFAULT_PORT} is in use, maybe by Marquee VR's rooms-only mode, which passes rooms on by itself." else null
+              if (forwarder == null) "Port ${Relay.DEFAULT_PORT} is in use, maybe by StormLight's rooms-only mode, which passes rooms on by itself." else null
           if (problem != _state.value.forwardProblem) _state.update { it.copy(forwardProblem = problem) }
         }
         val to = forwarder?.passingTo
@@ -579,7 +647,7 @@ class Together(
         }
         input.readUTF().takeIf { it.isNotBlank() }?.let { shown -> members[me] = members.getValue(me).copy(name = shown) }
         scope.launch {
-          if (relay == null) rememberHouse(_state.value.address)
+          if (relay == null) rememberHouse(_state.value.address, roomMachine)
           _state.update { it.copy(mode = if (relay != null) RoomMode.Hosting else RoomMode.Guest, notice = null) }
           publishPeople()
           if (relay != null) send(Wire.write(Wire.PLACE) { writeByte(model.cinema.value.environment.ordinal) })
@@ -589,10 +657,21 @@ class Together(
       }
       Wire.NEED_PLEX -> {
         val machine = input.readUTF()
+        val nonce = input.nonce()
+        val asked = connection
         scope.launch {
-          val token = withContext(Dispatchers.IO) { model.serverToken(machine) }
-          if (token == null) end(Relay.NOT_ON_SERVER)
-          else connection?.send(Wire.write(Wire.PLEX) { writeUTF(token) })
+          val url = RoomAddress.parse(_state.value.address).orEmpty()
+          val answer = plexAnswer(machine, nonce, joinCode, url, house = null)
+          if (asked !== connection) return@launch
+          when {
+            answer != null -> {
+              roomMachine = machine
+              asked?.send(answer)
+            }
+            // Its own server, and a host too old to check that without being sent the token.
+            model.serverAccess(machine)?.second == true -> end(OLD_HOST)
+            else -> end(Relay.NOT_ON_SERVER)
+          }
         }
       }
       Wire.REJECT -> {
@@ -625,7 +704,7 @@ class Together(
             if (samples <= Voice.FRAME * 4) voices.add(from, Adpcm.decode(data, samples))
           }
           Wire.THROW -> {
-            val list = List(input.readUnsignedByte()) {
+            val list = List(input.readUnsignedByte().coerceAtMost(Wire.MAX_THROWN)) {
               Thrown(Snack.entries[input.readUnsignedByte().coerceIn(0, Snack.entries.size - 1)], input.v3(), input.v3())
             }
             thrown.add(list)
@@ -638,11 +717,16 @@ class Together(
             }
           }
           Wire.WATCH -> {
-            watch =
+            val heard =
                 Watch(
                     input.readUTF(), input.readUTF(), input.readUTF(), input.readUTF(),
                     input.readLong(), input.readLong(), input.readBoolean(),
                 )
+            // Only the host says what to watch, only from the Plex server the room asked this app
+            // about on the way in, and only by a film's number: nothing else is followed.
+            val wanted = roomMachine
+            val fair = from == hostId && heard.key.all(Char::isDigit) && (wanted == null || heard.machine == wanted)
+            if (fair) watch = heard
           }
         }
       }
@@ -753,8 +837,11 @@ class Together(
     }
     val now = connection.relayNow()
     if (playing == null || playing.item.ratingKey != watch.key) {
-      if (opening == watch.key) return
+      // Still starting. If it never did (the server didn't answer), it's tried again after a while.
+      val clock = System.currentTimeMillis()
+      if (opening == watch.key && (playing != null || clock - openingAt < 10_000)) return
       opening = watch.key
+      openingAt = clock
       // It takes a moment to start, so it starts a moment ahead.
       model.followOpen(watch.key, watch.position(now) + if (watch.playing) 1_500 else 0, watch.playing)
       return
@@ -879,9 +966,15 @@ class Together(
     val head = input.v3()
     val forward = input.v3()
     val up = input.v3()
-    val hands = List(input.readUnsignedByte()) {
+    val hands = List(input.readUnsignedByte().coerceAtMost(2)) {
       input.v3() to Snack.entries.getOrNull(input.readUnsignedByte())
     }
+    // What a well-behaved app never sends is dropped: a body far from its seat or made of numbers
+    // that aren't numbers (which would also silence everyone's voices), or a seat that isn't there.
+    val near = { v: V3 -> v.x.isFinite() && v.y.isFinite() && v.z.isFinite() && v.length() < 3f }
+    if (!near(head) || !near(forward) || !near(up) || hands.any { !near(it.first) }) return
+    val seats = Venue.of(environment)?.chairs?.size
+    if (seats != null && chair !in 0 until seats) return
     val body = Body(environment, chair, snacks, head, forward, up, hands)
     val drawn = bodies[from]
     if (drawn == null || drawn.body.environment != environment || drawn.body.chair != chair) bodies[from] = Drawn(body)
@@ -999,6 +1092,10 @@ class Together(
     private const val MAX_HOUSES = 5
     /** The app's own record of the Plex server it uses, by machine id. */
     const val KEY_SERVER = "server"
+    /** The app's own record of the Plex account's token, which announcements in the house are signed by. */
+    const val KEY_ACCOUNT = "token"
+    private const val OLD_HOST =
+        "The host's StormLight is older than this one and can't check your own Plex server safely. Ask them to update."
     private const val DEGREES = PI.toFloat() / 180
     private val SEATED_HEAD = V3(0f, 1.15f, 0.05f)
 

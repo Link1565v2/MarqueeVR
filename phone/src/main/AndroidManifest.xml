@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Marquee for phones and tablets: the same menus and player without a headset. The film fills the screen. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" android:installLocation="auto">
+
+  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+  <uses-permission android:name="android.permission.INTERNET" />
+  <!-- Talking in a room. Asked for when the microphone is first switched on. -->
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+  <!-- Cleartext is needed for Plex servers on a home network that have no secure address. -->
+  <application
+      android:allowBackup="false"
+      android:icon="@drawable/ic_launcher"
+      android:label="@string/app_name"
+      android:largeHeap="true"
+      android:theme="@android:style/Theme.Black.NoTitleBar"
+      android:usesCleartextTraffic="true">
+    <!-- Turning the phone doesn't restart the app: the film carries on. -->
+    <activity
+        android:name=".phone.PhoneActivity"
+        android:configChanges="density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+        android:exported="true"
+        android:launchMode="singleTask"
+        android:windowSoftInputMode="adjustResize">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

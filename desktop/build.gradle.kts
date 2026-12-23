@@ -26,6 +26,7 @@ val jcefNatives by configurations.creating
 
 dependencies {
   implementation(project(":core"))
+  implementation(project(":scene"))
   implementation(libs.compose.desktop.windows)
   implementation(libs.compose.desktop.material3)
   implementation(libs.compose.desktop.icons)
@@ -92,7 +93,7 @@ tasks.named<JavaExec>("run") {
 /** Everything needed to run on a PC without Java: jars, libmpv, a Java runtime and a launcher. */
 val packageApp by
     tasks.registering(Sync::class) {
-      into(layout.buildDirectory.dir("MarqueeVR"))
+      into(layout.buildDirectory.dir("StormLight"))
       from(tasks.jar) { into("lib") }
       from(configurations.runtimeClasspath) { into("lib") }
       from("native") { into("native") }

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<resources>
+  <!-- Its own name, so it can't be mistaken for the Meta version on a Quest that has both. -->
+  <string name="app_name">StormLight (OpenXR)</string>
+</resources>

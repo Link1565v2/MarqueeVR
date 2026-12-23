@@ -1,5 +1,7 @@
 package app.marqueevr.desktop
 
+import app.marqueevr.scene.*
+
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,13 +14,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
-import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.marqueevr.AppModel
+import app.marqueevr.cinema.PadAction
+import app.marqueevr.cinema.SeatPick
 import app.marqueevr.Route
 import app.marqueevr.cinema.CinemaLayout
 import app.marqueevr.cinema.CinemaSettings
@@ -46,6 +49,7 @@ import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -90,6 +94,15 @@ class App(options: Options) {
   private lateinit var web: WebPanel
   val stormAmpTyping = MutableStateFlow(false)
 
+  /** True while a headset shows the cinema: just the film on the monitor isn't offered then. */
+  val headsetOn = MutableStateFlow(false)
+
+  /**
+   * Where the player bar goes while the window shows just the film (see
+   * [app.marqueevr.cinema.PlainView]), or null while it shows the cinema.
+   */
+  @Volatile var plainBar: Board? = null
+
   /** The boards a pointer can click: the menu, the player bar, and StormAmp's page and its strip. */
   val pointable: List<SceneBoard>
     get() = listOf(boards[0], boards[1], boards[4], boards[5])
@@ -127,6 +140,11 @@ class App(options: Options) {
                   { model.serverId },
                   "Marquee VR on PC",
               ) { address, cookie -> Chromium.cookie(address, cookie) }
+          // Signing out of Plex takes the previous person's StormAmp sign-ins and room with it.
+          model.onSignOut {
+            stormAmp.disconnectAll()
+            together.leave()
+          }
           // 16:10 at 1920 by 1200, laid out like a 1280 by 800 screen.
           web = WebPanel(1920, 1200, 1.5, options.data)
           web.onTyping = { stormAmpTyping.value = it }
@@ -135,7 +153,7 @@ class App(options: Options) {
               UiPanel(1280, 800, 1.5f, dispatcher) { Browse() },
               UiPanel(1056, 653, 1.5f, dispatcher) { Controls() },
               UiPanel(1280, 240, 1f, dispatcher) { Subtitles() },
-              UiPanel(560, 470, 1.5f, dispatcher) { DesktopUi(posters) { MouseHints() } },
+              UiPanel(560, 500, 1.5f, dispatcher) { DesktopUi(posters) { MouseHints() } },
               UiPanel(1280, 420, 1.5f, dispatcher) { StormAmpStrip() },
           )
         }
@@ -200,6 +218,12 @@ class App(options: Options) {
       model.closePlayer()
     }
     Thread.sleep(400) // Time to tell the server where the viewer stopped.
+    // Nothing may reach mpv once it's destroyed: the sound devices' thread stops, the UI's work
+    // is cancelled, and whatever the UI thread is in the middle of finishes first.
+    sound.close()
+    scope.cancel()
+    runCatching { executor.submit(Runnable {}).get() }
+    web.close()
     player.close()
     executor.shutdown()
   }
@@ -233,7 +257,10 @@ class App(options: Options) {
   private fun Controls() =
       DesktopUi(posters) {
         val places by environments.collectAsState()
-        ControlsPanel(model, places, onSheet = { sheetOpen = it }, together = together) { showControls(false) }
+        val headset by headsetOn.collectAsState()
+        ControlsPanel(model, places, onSheet = { sheetOpen = it }, together = together, onFilled = { barFilled = it }, plain = !headset) {
+          showControls(false)
+        }
       }
 
   @Composable
@@ -263,6 +290,12 @@ class App(options: Options) {
 
   @Volatile private var controlsVisible = false
   @Volatile private var sheetOpen = false
+
+  /**
+   * How much of the player bar's panel is filled, from the bottom. The rest, where its settings
+   * sheet opens, is see-through, and pointers pass through it.
+   */
+  @Volatile private var barFilled = 1f
   private var lastActivity = 0L
   private var wasPlaying = false
   private var shownInvite: app.marqueevr.party.OpenRoom? = null
@@ -277,7 +310,7 @@ class App(options: Options) {
     val invite = together.state.value.invite
     if (invite != null && playing != null && invite !== shownInvite) showControls(true)
     shownInvite = invite
-    val idle = System.nanoTime() - lastActivity > HIDE_AFTER
+    val idle = model.barHide.value.due((System.nanoTime() - lastActivity) / 1_000_000)
     if (idle && invite == null && playing?.playing == true && playing.error == null) controlsVisible = false
 
     val eye = stage.eye
@@ -292,7 +325,8 @@ class App(options: Options) {
         } else null
     // Below the screen and tilted up, like a tray, clear of the seat in front.
     controls.board =
-        if (controlsVisible) {
+        if (controlsVisible && plainBar != null) plainBar
+        else if (controlsVisible) {
           val cinema = model.cinema.value
           val place = CinemaLayout.panels(cinema)
           val at = CinemaLayout.turn(cinema, place.tray)
@@ -306,8 +340,10 @@ class App(options: Options) {
         if (separate && player.subtitle.value.isNotBlank()) subtitleBoard(stage) else null
     boards[3].board = hints
     // StormAmp's page where the screen is, 16:10, and its strip just under it.
+    // The screen's frame and curtains fit the page while it shows (Stage.page).
+    stage.page = if (stormAmpShown) CinemaLayout.page(model.cinema.value) else null
     if (stormAmpShown) {
-      val screen = CinemaLayout.screen(model.cinema.value, 16f / 10f)
+      val screen = CinemaLayout.page(model.cinema.value)
       val tilt = -toRadians(screen.pitch)
       val yaw = toRadians(screen.yaw)
       boards[4].board = Board(Vector3f(screen.x, screen.y, screen.z), screen.width, screen.height, tilt, yaw)
@@ -461,6 +497,7 @@ class App(options: Options) {
 
   /** Tells the room where the viewer's head and hands are. */
   fun updatePeople(head: Head?, hands: List<Hand>) {
+    snacks.look = head?.forward
     together.update(model.cinema.value, head, hands.map { HandState(it.at, snacks.holding(it.id)) })
   }
 
@@ -483,6 +520,7 @@ class App(options: Options) {
     get() {
       val playing = model.playing.value
       return playing?.plan != null &&
+          plainBar == null &&
           playing.format.projection == Projection.Flat &&
           model.cinema.value.environment.isFree
     }
@@ -533,9 +571,7 @@ class App(options: Options) {
 
   /** Puts the jump line and halo away until the next click or trigger pull. True if they showed. */
   private fun hideAim(): Boolean {
-    val showed = marked != null && System.nanoTime() < aimUntil
-    aimUntil = 0L
-    marked = null
+    val showed = seats.hide(System.nanoTime() / 1_000_000)
     aim = null
     return showed
   }
@@ -578,21 +614,17 @@ class App(options: Options) {
   }
 
   /** The chair the pointer is on, while the pointer shows. */
-  @Volatile var marked: Int? = null
-    private set
+  val marked: Int?
+    get() = seats.marked
+
+  private val seats = SeatPick()
 
   /** The pointer on [marked], which the curve to it is drawn from. */
   @Volatile var aim: Ray? = null
     private set
 
-  /** Marks the chair [ray] points at, and sits the viewer there when [clicked]. */
-  /**
-   * Until when seats can be aimed at, with a controller or the mouse: a few seconds after a trigger
-   * pull or click, or a new seat marked.
-   */
-  private var aimUntil = 0L
-
-  private fun aimAtChair(ray: Ray, clicked: Boolean, rests: Boolean = false): Boolean {
+  /** Marks the chair [ray] points at, and sits the viewer there when [clicked] (see [SeatPick]). */
+  private fun aimAtChair(ray: Ray, clicked: Boolean): Boolean {
     // Seats can be picked with the player bar closed too.
     val cinema = model.cinema.value
     val chair =
@@ -601,30 +633,11 @@ class App(options: Options) {
           CinemaLayout.chairAt(cinema, origin, V3(ray.direction.x, ray.direction.y, ray.direction.z), marked)
               ?.takeIf { !together.taken(it) } // Someone else sits there.
         } else null
-    if (rests) {
-      // The jump line and halo rest after a few seconds; a trigger pull or click brings them back.
-      val now = System.nanoTime()
-      if (now >= aimUntil) {
-        marked = null
-        aim = null
-        if (!clicked) return false
-        aimUntil = now + AIM_NS
-        if (chair == null) return false
-        // Brought back on a seat: it's marked, ready for a second click to jump, and the click
-        // does nothing else (the player bar stays closed).
-        marked = chair
-        aim = ray
-        return true
-      }
-      if (clicked) aimUntil = now + AIM_NS
-    }
-    if (rests && chair != null && chair != marked) aimUntil = System.nanoTime() + AIM_NS
-    marked = chair
-    aim = if (chair != null) ray else null
-    if (chair == null || !clicked) return false
+    val picked = seats.aim(chair, clicked, System.nanoTime() / 1_000_000)
+    aim = if (seats.marked != null) ray else null
+    if (picked == null) return clicked && seats.marked != null
     lastActivity = System.nanoTime()
-    marked = null
-    onUi { model.setCinema(CinemaLayout.jumped(model.cinema.value, chair)) }
+    onUi { model.setCinema(CinemaLayout.jumped(model.cinema.value, picked)) }
     return true
   }
 
@@ -641,23 +654,29 @@ class App(options: Options) {
     // A drag stays on its panel, even when the pointer slips off the edge.
     val found =
         hits.find { pressed && it.first === target }
-            ?: hits.filter { it.second.inside }.minByOrNull { it.second.distance }
+            ?: hits
+                .filter { (item, hit) -> hit.inside && (item !== boards[1] || hit.v >= 1 - barFilled) }
+                .minByOrNull { it.second.distance }
     val old = target
     if (old != null && found?.first !== old) {
       val release = pressed
       onUi {
-        if (release) old.panel.pointer(PointerEventType.Release, -1f, -1f, false)
-        old.panel.pointer(PointerEventType.Exit, -1f, -1f, false)
+        if (release) old.panel.pointer(PointerKind.Release, -1f, -1f, false)
+        old.panel.pointer(PointerKind.Exit, -1f, -1f, false)
       }
       pressed = false
     }
     target = found?.first
     if (found == null) {
-      if (aimAtChair(ray, clicked, rests = true)) return null
+      // With just the film showing there are no seats to pick.
+      if (plainBar != null) {
+        seats.away()
+        aim = null
+      } else if (aimAtChair(ray, clicked)) return null
       if (clicked && wakes) wake()
       return null
     }
-    marked = null
+    seats.away()
     aim = null
     val (item, hit) = found
     val before = pressed
@@ -667,13 +686,13 @@ class App(options: Options) {
     if (down || scroll != 0f) lastActivity = System.nanoTime()
     val entered = old !== item
     onUi {
-      if (entered) item.panel.pointer(PointerEventType.Enter, hit.u, hit.v, false)
-      item.panel.pointer(PointerEventType.Move, hit.u, hit.v, before)
+      if (entered) item.panel.pointer(PointerKind.Enter, hit.u, hit.v, false)
+      item.panel.pointer(PointerKind.Move, hit.u, hit.v, before)
       if (now != before) {
-        val type = if (now) PointerEventType.Press else PointerEventType.Release
+        val type = if (now) PointerKind.Press else PointerKind.Release
         item.panel.pointer(type, hit.u, hit.v, now)
       }
-      if (scroll != 0f) item.panel.pointer(PointerEventType.Scroll, hit.u, hit.v, now, scroll)
+      if (scroll != 0f) item.panel.pointer(PointerKind.Scroll, hit.u, hit.v, now, scroll)
     }
     return hit.distance
   }
@@ -737,7 +756,7 @@ class App(options: Options) {
       lastActivity = now
       headset.facing += Math.toRadians((way * CinemaLayout.NUDGE).toDouble()).toFloat()
     }
-    // The left stick (0) tilts the view; the right stick (1) raises or lowers the viewer.
+    // The left stick tilts the view and the right one raises or lowers the viewer, unless swapped.
     val up = if (abs(hand.y) > 0.6f && abs(hand.y) > abs(hand.x) && target == null) (if (hand.y > 0) 1 else -1) else 0
     if (up == 0) {
       nudgingUp[i] = 0
@@ -745,7 +764,7 @@ class App(options: Options) {
       nextNudgeUp[i] = now + if (up == nudgingUp[i]) 250_000_000L else 450_000_000L
       nudgingUp[i] = up
       lastActivity = now
-      if (i == 1) {
+      if (i == model.pads.value.risingHand) {
         lift = (lift + up * CinemaLayout.NUDGE_LIFT).coerceIn(-CinemaLayout.MAX_LIFT, CinemaLayout.MAX_LIFT)
       } else if (cinema.environment.isFree) {
         // Looking higher: the screen sits lower in view.
@@ -760,6 +779,7 @@ class App(options: Options) {
 
   fun controllers(headset: Headset, seconds: Float): List<Pair<Ray, Float>> {
     val now = System.nanoTime()
+    headset.pads = model.pads.value
     var scroll = 0f
     // Only a grip that starts on the bar under the screen takes hold of the screen.
     val gripping = headset.input.find { it.grip && it.ray != null }
@@ -783,6 +803,10 @@ class App(options: Options) {
       }
       if (moving && hand === holding) return@forEachIndexed // Its stick resizes the screen.
       if (hand.mainPressed) wake()
+      if (hand.pressed and PadAction.PlayPause.bit != 0) togglePlaying()
+      if (hand.pressed and PadAction.SkipBack.bit != 0) seek(-10_000)
+      if (hand.pressed and PadAction.SkipAhead.bit != 0) seek(30_000)
+      if (hand.pressed and PadAction.Recentre.bit != 0) headset.recentre()
       nudge(headset, i, hand, now)
       if (target != null && abs(hand.y) > 0.25f && abs(hand.y) > abs(hand.x)) scroll -= hand.y * seconds * 14
     }
@@ -793,6 +817,15 @@ class App(options: Options) {
     val distance = point(ray, hand.select, scroll, wakes = false)
     // The beam always shows, so the viewer can see what they point at.
     return listOf(ray to (distance ?: 5f))
+  }
+
+  /**
+   * The headset is gone: the next one starts afresh, rather than resuming a film because the last
+   * one lost focus on its way out (the viewer may have paused it on purpose since).
+   */
+  fun headsetGone() {
+    focused = true
+    onUi { resumeOnFocus = false }
   }
 
   /** Pauses while the SteamVR menu is open or the headset is off. */
@@ -812,9 +845,7 @@ class App(options: Options) {
   }
 
   companion object {
-    private const val AIM_NS = 4_000_000_000L
 
-    private const val HIDE_AFTER = 6_000_000_000L
     private const val HOLD = 800_000_000L
     private const val TILT = 0.384f // 22 degrees
     private const val MOUSE = 0

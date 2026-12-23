@@ -1,5 +1,7 @@
 package app.marqueevr.desktop
 
+import app.marqueevr.scene.*
+
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
@@ -55,7 +57,16 @@ class UiPanel(
     }
   }
 
-  override fun pointer(type: PointerEventType, u: Float, v: Float, pressed: Boolean, scroll: Float) {
+  override fun pointer(kind: PointerKind, u: Float, v: Float, pressed: Boolean, scroll: Float) {
+    val type =
+        when (kind) {
+          PointerKind.Enter -> PointerEventType.Enter
+          PointerKind.Exit -> PointerEventType.Exit
+          PointerKind.Move -> PointerEventType.Move
+          PointerKind.Press -> PointerEventType.Press
+          PointerKind.Release -> PointerEventType.Release
+          PointerKind.Scroll -> PointerEventType.Scroll
+        }
     scene.sendPointerEvent(
         eventType = type,
         position = Offset(u * width, v * height),

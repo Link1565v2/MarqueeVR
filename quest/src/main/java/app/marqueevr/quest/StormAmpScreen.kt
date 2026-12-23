@@ -1,6 +1,7 @@
 package app.marqueevr.quest
 
 import android.annotation.SuppressLint
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
@@ -51,8 +52,42 @@ fun questStormAmpCookie(address: String, cookie: String?) {
 }
 
 /**
+ * True when [url] is a page of the StormAmp at [address]: the same scheme, host and port. A look-alike that only
+ * starts with the address (music.example.com.evil.net, or the address used as a sign-in name before another host)
+ * is not.
+ */
+internal fun isStormAmpPage(url: String?, address: String): Boolean {
+  // Browsers read a backslash as a slash, which Uri does not, so the two could disagree about the host.
+  if (url == null || '\\' in url) return false
+  val page = Uri.parse(url)
+  val home = Uri.parse(address)
+  val scheme = page.scheme?.lowercase()
+  if (scheme != "http" && scheme != "https") return false
+  if (page.encodedUserInfo != null) return false
+  val host = page.host?.takeIf { it.isNotEmpty() } ?: return false
+  return scheme == home.scheme?.lowercase() && host.equals(home.host, ignoreCase = true) && port(page) == port(home)
+}
+
+/** The port a web address goes to, which is the scheme's own when none is written. */
+private fun port(uri: Uri): Int =
+    uri.port.takeIf { it != -1 } ?: if (uri.scheme.equals("https", ignoreCase = true)) 443 else 80
+
+/** The page now on screen, if any (main thread only). */
+private var shownPage: WebView? = null
+private var pagePaused = false
+
+/**
+ * Stops or carries on StormAmp's page, and what it plays: for when the headset comes off or the app isn't in
+ * front, and when it is back.
+ */
+fun pauseStormAmpPage(paused: Boolean) {
+  pagePaused = paused
+  shownPage?.let { if (paused) it.onPause() else it.onResume() }
+}
+
+/**
  * StormAmp's own page, on the big screen. Its text boxes are typed into with the menu's keys, which show while one
- * is in use (the page says so through [Typing]); the strip along the bottom goes back to Marquee VR.
+ * is in use (the page says so through [Typing]); the strip along the bottom goes back to StormLight.
  */
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
@@ -61,7 +96,12 @@ fun StormAmpScreen(link: StormAmpLink) {
   val address = state.showing ?: return
   var typing by remember { mutableStateOf(false) }
   var web by remember { mutableStateOf<WebView?>(null) }
-  DisposableEffect(Unit) { onDispose { web?.destroy() } }
+  DisposableEffect(Unit) {
+    onDispose {
+      if (shownPage === web) shownPage = null
+      web?.destroy()
+    }
+  }
   // The sign-in put back (StormAmpLink.signedOut): the page again.
   androidx.compose.runtime.LaunchedEffect(state.reloads) { if (state.reloads > 0) web?.reload() }
   Column(Modifier.fillMaxSize().background(Palette.Background)) {
@@ -75,25 +115,38 @@ fun StormAmpScreen(link: StormAmpLink) {
             settings.mediaPlaybackRequiresUserGesture = false
             settings.userAgentString = settings.userAgentString + " MarqueeVR"
             CookieManager.getInstance().setAcceptCookie(true)
-            addJavascriptInterface(Typing({ typing = it }) { link.signedOut(address) }, "MarqueeTyping")
+            val page = this
+            // Only StormAmp's own pages are heard: any other page that got here is ignored.
+            addJavascriptInterface(
+                Typing({ isStormAmpPage(page.url, address) }, { typing = it }) { link.signedOut(address) },
+                "MarqueeTyping",
+            )
             webChromeClient = WebChromeClient()
             webViewClient =
                 object : WebViewClient() {
                   override fun onPageFinished(view: WebView, url: String) {
+                    // Only StormAmp's own pages get the typing script.
+                    if (!isStormAmpPage(url, address) || !isStormAmpPage(view.url, address)) return
                     view.evaluateJavascript(stormAmpPageScript("(m) => MarqueeTyping.tell(m)"), null)
                   }
 
                   override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
                       // StormAmp's own pages stay here; links elsewhere (Tidal, YouTube) aren't opened.
-                      !request.url.toString().startsWith(address)
+                      !isStormAmpPage(request.url.toString(), address)
                 }
             loadUrl("$address/")
             web = this
+            shownPage = this
+            // Opened while the headset is off (a film ending, say): quiet until it is back on.
+            if (pagePaused) onPause()
           }
         },
     )
     if (typing) {
-      VrKeyboard({ text -> web?.evaluateJavascript("window.marqueeType(${scriptString(text)})", null) }) {
+      VrKeyboard(
+          { text -> web?.evaluateJavascript("window.marqueeType(${scriptString(text)})", null) },
+          onEnter = { web?.evaluateJavascript("window.marqueeEnter && window.marqueeEnter()", null) },
+      ) {
         web?.evaluateJavascript("window.marqueeErase()", null)
       }
     }
@@ -102,7 +155,7 @@ fun StormAmpScreen(link: StormAmpLink) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      Pill("Back to Marquee VR", selected = true) { link.hide() }
+      Pill("Back to StormLight", selected = true) { link.hide() }
       Box(Modifier.weight(1f)) {
         Label("StormAmp · $address", size = 15, color = Palette.Muted)
       }
@@ -111,15 +164,21 @@ fun StormAmpScreen(link: StormAmpLink) {
   }
 }
 
-/** The page telling Marquee VR when one of its text boxes is in use. */
-private class Typing(private val onChange: (Boolean) -> Unit, private val onSignedOut: () -> Unit) {
+/** The page telling StormLight when one of its text boxes is in use. */
+private class Typing(
+    /** Whether the page on screen is one to listen to, asked on the main thread. */
+    private val trusted: () -> Boolean,
+    private val onChange: (Boolean) -> Unit,
+    private val onSignedOut: () -> Unit,
+) {
   private val main = Handler(Looper.getMainLooper())
 
-  /** "typing" / "done": a text box in use or not; "signedout": StormAmp's owner signed this Marquee VR out, so
+  /** "typing" / "done": a text box in use or not; "signedout": StormAmp's owner signed this StormLight out, so
    * it asks again rather than show StormAmp's own sign-in. */
   @JavascriptInterface
   fun tell(word: String) =
       main.post {
+            if (!trusted()) return@post
             when (word) {
               "typing" -> onChange(true)
               "done" -> onChange(false)

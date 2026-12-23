@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<resources>
+  <!-- Its own name: on a phone or tablet there is no cinema, only the film. -->
+  <string name="app_name">StormLight</string>
+</resources>

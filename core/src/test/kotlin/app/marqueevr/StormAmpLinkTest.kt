@@ -143,6 +143,111 @@ class StormAmpLinkTest {
     assertFalse(StormAmpLink.sendable("http://music.example.com:8765"))
     assertFalse(StormAmpLink.sendable("http://8.8.8.8:8765"))
     assertFalse(StormAmpLink.sendable("http://172.40.1.2:8765"))
+    // Names that only look like a home address, and addresses that hide their host.
+    assertFalse(StormAmpLink.sendable("http://10.0.0.1.evil.com:8765"))
+    assertFalse(StormAmpLink.sendable("http://10.0.0.1:x@evil.com/"))
+    assertFalse(StormAmpLink.sendable("http://192.168.1.10.attacker.net"))
+    assertFalse(StormAmpLink.sendable("http://user@192.168.1.10:8765"))
+    assertFalse(StormAmpLink.sendable("http://192.168.1.999:8765"))
+    assertFalse(StormAmpLink.sendable("http://[::1]:8765"))
+    assertFalse(StormAmpLink.sendable("http://[fd00::1]:8765"))
+    assertFalse(StormAmpLink.sendable("ftp://192.168.1.10"))
+    assertFalse(StormAmpLink.sendable("192.168.1.10:8765"))
+    assertTrue(StormAmpLink.sendable("http://192.168.1.10:8765/"))
+    assertTrue(StormAmpLink.sendable("http://127.0.0.1:8765"))
+  }
+
+  /** A stand-in that answers /api/find as StormAmp and everything else with [answer]. */
+  private fun oddStormAmp(answer: (com.sun.net.httpserver.HttpExchange) -> Unit): HttpServer =
+      HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+        createContext("/api/find") { ex ->
+          val body = """{"app":"StormAmp","web":null}""".toByteArray()
+          ex.sendResponseHeaders(200, body.size.toLong())
+          ex.responseBody.use { it.write(body) }
+        }
+        createContext("/api/marquee/signin") { ex ->
+          ex.requestBody.readBytes()
+          answer(ex)
+        }
+        start()
+      }
+
+  private suspend fun StormAmpLink.connectFails(): StormAmpState {
+    connect()
+    connect() // (a second press while the first is on its way does nothing)
+    return withTimeout(5000) { state.first { it.step == StormAmpState.Step.Asking && it.error != null } }
+  }
+
+  @Test
+  fun anOddAnswerToTheSignInGoesBackToTheQuestion() = runBlocking {
+    var signIns = 0
+    val odd = oddStormAmp { ex ->
+      signIns++
+      val body = """{"cookie":{}}""".toByteArray()
+      ex.sendResponseHeaders(200, body.size.toLong())
+      ex.responseBody.use { it.write(body) }
+    }
+    val link = StormAmpLink(this, MemoryStore(), { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC") { _, _ -> }
+    link.typeAndAsk(odd.url())
+    assertEquals("StormAmp didn't send a sign-in.", link.connectFails().error)
+    assertEquals(1, signIns)
+    assertTrue(link.state.value.connections.isEmpty())
+    odd.stop(0)
+  }
+
+  @Test
+  fun aSignInIsNotFollowedSomewhereElse() = runBlocking {
+    val sent = mutableListOf<String>()
+    val other = fakeStormAmp("plexB", sent)
+    val odd = oddStormAmp { ex ->
+      ex.responseHeaders.add("Location", "http://localhost:${other.address.port}/api/marquee/signin")
+      ex.sendResponseHeaders(307, -1)
+      ex.close()
+    }
+    val link = StormAmpLink(this, MemoryStore(), { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC") { _, _ -> }
+    link.typeAndAsk(odd.url())
+    assertEquals("StormAmp said no (307).", link.connectFails().error)
+    assertTrue("the Plex sign-in went nowhere else", sent.isEmpty())
+    odd.stop(0)
+    other.stop(0)
+  }
+
+  @Test
+  fun anEndlessAnswerIsGivenUpOn() = runBlocking {
+    val odd = oddStormAmp { ex ->
+      ex.sendResponseHeaders(200, 0) // (no length: it goes on as long as it's read)
+      try {
+        ex.responseBody.use { out -> repeat(64) { out.write(ByteArray(4096) { ' '.code.toByte() }) } }
+      } catch (_: java.io.IOException) {
+        // (the reader hung up, as it should)
+      }
+    }
+    val link = StormAmpLink(this, MemoryStore(), { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC") { _, _ -> }
+    link.typeAndAsk(odd.url())
+    assertEquals("StormAmp sent more than StormLight expected.", link.connectFails().error)
+    odd.stop(0)
+  }
+
+  @Test
+  fun signingOutOfThemAllForgetsWhatWasFound() = runBlocking {
+    val sent = mutableListOf<String>()
+    val a = fakeStormAmp("plexA", sent)
+    val cookies = mutableListOf<Pair<String, String?>>()
+    val store = MemoryStore()
+    store.set("stormamp_found", "${a.url()} http://192.168.1.77:8765")
+    val link = StormAmpLink(this, store, { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC") { ad, c -> cookies += ad to c }
+    link.typeAndAsk(a.url())
+    assertNull("found where it was asked: nothing more to say", link.state.value.via)
+    link.connect()
+    link.connected(a.url())
+    link.disconnectAll()
+    val after = link.state.value
+    assertTrue(after.connections.isEmpty())
+    assertNull(after.showing)
+    assertEquals(a.url() to null, cookies.last())
+    assertNull(store.get("stormamp_found"))
+    assertNull(store.get("stormamp_links"))
+    a.stop(0)
   }
 
   /** Against StormAmp's own server, when one is given (STORMAMP_URL: a test copy with stand-ins for Plex). */

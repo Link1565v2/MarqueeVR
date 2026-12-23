@@ -231,8 +231,8 @@ object CinemaLayout {
     return if (kept <= score * 2f + 0.006f) keep else best
   }
 
-  /** How far off a far chair a pointer may be, as a slope: about 1.7 degrees. */
-  private const val FAR_AIM = 0.03f
+  /** How far off a far chair a pointer may be, as a slope: about 2.6 degrees. */
+  private const val FAR_AIM = 0.045f
 
   private val halves = HashMap<Venue, Float>()
 
@@ -373,6 +373,13 @@ object CinemaLayout {
       ScreenPlacement(0f, max(EYE_HEIGHT, 0.2f + height / 2), distance, width, height, radius)
     }
   }
+
+  /**
+   * Where a web page (StormAmp's) goes: the screen's place at 16:10, and flat whatever the screen's curve, as the
+   * page's panel is. The screen's frame and curtains are built round this while the page shows ([surround]); round
+   * a curved screen, its canvas would stand in front of the page's sides and the page would reach past its frame.
+   */
+  fun page(settings: CinemaSettings): ScreenPlacement = screen(settings, 16f / 10f).copy(radius = null)
 
   // ---- Moving the screen in free places ----
 

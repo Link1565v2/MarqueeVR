@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.net.Uri
 import android.os.Process
+import android.os.SystemClock
 import android.view.Surface
 import app.marqueevr.PlayingState
 import app.marqueevr.R
@@ -19,6 +20,7 @@ import app.marqueevr.cinema.SnackModels
 import app.marqueevr.cinema.Environment
 import app.marqueevr.cinema.Mesh3
 import app.marqueevr.cinema.Projection
+import app.marqueevr.cinema.PadMap
 import app.marqueevr.cinema.ScreenPlacement
 import app.marqueevr.cinema.Stereo
 import app.marqueevr.cinema.V3
@@ -79,7 +81,7 @@ import kotlin.concurrent.thread
 import kotlin.random.Random
 
 /** Everything in the 3D scene: the rooms, the screen, and where the panels float. */
-class CinemaStage(private val activity: AppSystemActivity, private val player: QuestPlayer) {
+class CinemaStage(private val activity: AppSystemActivity, private val player: QuestPlayer, private val pads: () -> PadMap) {
   private val scene
     get() = activity.scene
 
@@ -115,13 +117,16 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
   fun showStormAmp(shown: Boolean) {
     stormAmpShown = shown
     placeStormAmp()
+    // The screen's frame and curtains fit the page while it shows, and the film's again after.
+    updateSurround((playing?.format?.projection ?: Projection.Flat) == Projection.Flat)
     showPanel(stormAmp, shown && playing == null)
-    showPanel(browse, playing == null && !shown)
+    // Not before the viewer is placed, when the menu has no place yet either.
+    showPanel(browse, playing == null && !shown && headHeight != null)
   }
 
   private fun placeStormAmp() {
     if (!stormAmpShown) return
-    val place = CinemaLayout.screen(settings, 16f / 10f)
+    val place = CinemaLayout.page(settings)
     stormAmp.setComponents(
         Transform(Pose(Vector3(place.x, place.y, place.z), facing(place.yaw, place.pitch))),
         Scale(Vector3(place.width / STORMAMP_WIDTH)),
@@ -137,6 +142,42 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
         Visible(visible),
         Hittable(if (visible) MeshCollision.LineTest else MeshCollision.NoCollision),
     )
+    if (visible) withPanel(panel) { PadButtons.follow(it, pads) }
+    if (panel == controls) barCatches = visible
+  }
+
+  /** How much of the player bar's panel is filled, from the bottom: the rest is see-through. */
+  @Volatile var barFilled = 1f
+  private var barCatches = false
+
+  /** Whether a pointer is on the player bar's panel (true), its see-through part (false), or neither. */
+  fun onBar(from: Vector3, way: Vector3): Boolean? {
+    if (!controlsVisible) return null
+    val pose = controls.tryGetComponent<Transform>()?.transform ?: return null
+    val scale = controls.tryGetComponent<Scale>()?.scale?.x ?: 1f
+    val back = pose.q.inverse()
+    val at = back * (from - pose.t)
+    val along = back * way
+    if (abs(along.z) < 1e-4f) return null
+    val far = -at.z / along.z
+    if (far <= 0f) return null
+    val x = (at.x + along.x * far) / scale
+    val y = (at.y + along.y * far) / scale
+    if (abs(x) > BAR_WIDTH / 2 || abs(y) > BAR_HEIGHT / 2) return null
+    return y <= BAR_HEIGHT * (barFilled - 0.5f)
+  }
+
+  /**
+   * Lets pointers through the see-through part of the player bar's panel, where its settings
+   * sheet would open, rather than stopping them in mid-air. The SDK only knows whole panels, so
+   * the panel is out of the pointers' way while one is over that part and none is on the rest.
+   */
+  fun passPointers(on: List<Boolean?>) {
+    if (!controlsVisible) return
+    val catches = on.any { it == true } || on.none { it == false }
+    if (catches == barCatches) return
+    barCatches = catches
+    controls.setComponent(Hittable(if (catches) MeshCollision.LineTest else MeshCollision.NoCollision))
   }
   private val subtitles =
       Entity.create(
@@ -159,6 +200,12 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
   private var pivot = 0f
   private var shownRoom: Any? = null
   private var headHeight: Float? = null
+
+  /** Frames in a row on which the head's height made no sense. */
+  private var headTries = 0
+
+  /** True while [headHeight] is a stand-in, until the head is somewhere that can be measured. */
+  private var headGuessed = false
   private var houseLights = 1f
   private var hasCues = false
   private var subtitlesWait: (() -> Unit)? = null
@@ -213,7 +260,8 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
 
   /** Called every frame. */
   fun tick() {
-    if (headHeight == null) measureHead()
+    if (headHeight == null || headGuessed) measureHead()
+    placePadlock()
     val target = if (playing?.playing == true) 0f else 1f
     if (abs(target - houseLights) > 0.002f) {
       houseLights += (target - houseLights) * 0.03f
@@ -224,6 +272,8 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
   fun recenter() {
     // Wherever the viewer looks now becomes the way to the screen.
     headHeight = null // Measured again next frame, because the viewer may have sat down.
+    headGuessed = false
+    headTries = 0
     placedFor = null
   }
 
@@ -233,7 +283,13 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
     val y = scene.getViewerPose().t.y
     // The floor the viewer is on now, which is level 0 until they are first seated.
     val floor = placedFor?.let { CinemaLayout.seat(it)[1] } ?: 0f
-    headHeight = listOf(y - floor, y).firstOrNull { it in 0.6f..2.2f } ?: return
+    val height = listOf(y - floor, y).firstOrNull { it in 0.6f..2.2f }
+    if (height == null && (headGuessed || ++headTries < HEAD_TRIES)) return
+    // Lying down, or a floor level set wrongly: after a couple of seconds the nearest sensible
+    // height does, rather than leaving the viewer with no menu. A real one still replaces it.
+    headHeight = height ?: (y - floor).coerceIn(0.6f, 2.2f)
+    headGuessed = height == null
+    headTries = 0
     placeViewer()
   }
 
@@ -509,6 +565,79 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
   /** True for the menu and the player bar. */
   fun isPanel(entity: Entity?) = entity != null && (entity == browse || entity == controls)
 
+  fun isBar(entity: Entity?) = entity != null && entity == controls
+
+  // ---- The padlock ----
+
+  /** A small padlock, shut and open, that shows in a corner of the view when bare hands lock or unlock. */
+  private val padlocks: List<Entity> by lazy {
+    val amber = glowMaterial(Color.argb(255, 255, 196, 84), through = true)
+    val white = glowMaterial(Color.argb(240, 255, 255, 255), through = true)
+    activity.registerMeshCreator("mesh://marquee_padlock_shut") { padlockMesh(open = false, amber) }
+    activity.registerMeshCreator("mesh://marquee_padlock_open") { padlockMesh(open = true, white) }
+    listOf(hidden("mesh://marquee_padlock_shut"), hidden("mesh://marquee_padlock_open"))
+  }
+  private var padlockUntil = 0L
+  private var padlockOpen = false
+  private var padlockShown = false
+
+  /** Shows the padlock for a moment: shut for [locked], open for not. */
+  fun showPadlock(locked: Boolean) {
+    padlockOpen = !locked
+    padlockUntil = SystemClock.uptimeMillis() + PADLOCK_MS
+  }
+
+  /** Keeps the padlock up and to the right of where the viewer looks, then puts it away. */
+  private fun placePadlock() {
+    val show = SystemClock.uptimeMillis() < padlockUntil
+    if (!show && !padlockShown) return
+    padlockShown = show
+    val head = scene.getViewerPose()
+    val at = head.t + head.q * Vector3(0.2f, 0.14f, 0.8f)
+    padlocks.forEachIndexed { i, padlock ->
+      if (show && (i == 1) == padlockOpen) {
+        padlock.setComponents(Transform(Pose(at, head.q)), Visible(true))
+      } else {
+        padlock.setComponent(Visible(false))
+      }
+    }
+  }
+
+  /** A padlock about 5 cm tall, upright and facing along Z: a body with a shackle, lifted out on one side when [open]. */
+  private fun padlockMesh(open: Boolean, material: SceneMaterial): SceneMesh {
+    val size = 0.045f
+    val points = ArrayList<Float>()
+    val indices = ArrayList<Int>()
+    fun corner(x: Float, y: Float): Int {
+      points += x * size
+      points += y * size
+      points += 0f
+      return points.size / 3 - 1
+    }
+    // Both ways round, so it shows whichever way it faces.
+    fun face(a: Int, b: Int, c: Int, d: Int) { indices += listOf(a, b, c, b, d, c, a, c, b, b, c, d) }
+    fun rect(x0: Float, x1: Float, y0: Float, y1: Float) = face(corner(x0, y0), corner(x1, y0), corner(x0, y1), corner(x1, y1))
+    rect(-0.5f, 0.5f, -0.7f, 0f)
+    val lift = if (open) 0.45f else 0.2f
+    rect(-0.36f, -0.22f, 0f, lift)
+    rect(0.22f, 0.36f, if (open) lift - 0.15f else 0f, lift)
+    val sides = 12
+    var last: Pair<Int, Int>? = null
+    for (i in 0..sides) {
+      val angle = i * Math.PI.toFloat() / sides
+      val inner = corner(cos(angle) * 0.22f, lift + sin(angle) * 0.22f)
+      val outer = corner(cos(angle) * 0.36f, lift + sin(angle) * 0.36f)
+      last?.let { face(it.first, it.second, inner, outer) }
+      last = inner to outer
+    }
+    val count = points.size / 3
+    val normals = FloatArray(count * 3).also { for (v in 0 until count) it[v * 3 + 2] = 1f }
+    val triangles = TriangleMesh(count, indices.size, intArrayOf(0, indices.size), arrayOf(material))
+    triangles.updateGeometry(0, points.toFloatArray(), normals, FloatArray(count * 2), IntArray(count) { -1 })
+    triangles.updatePrimitives(0, indices.toIntArray())
+    return SceneMesh.fromTriangleMesh(triangles, false)
+  }
+
   // ---- The pointer beams ----
 
   /** A beam from each controller to what it points at, with a dot there, as in most VR apps. */
@@ -662,7 +791,7 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
       stars.setComponent(Visible(flat && environment.stars))
     }
     updateSurround(flat)
-    showPanel(browse, playing == null && headHeight != null)
+    showPanel(browse, playing == null && headHeight != null && !stormAmpShown)
     if (playing == null && controlsVisible) setControlsVisible(false)
   }
 
@@ -694,7 +823,10 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
       surroundFor = null
       return
     }
-    val wanted = Triple(environment, screenPlace(), playing?.plan != null)
+    // A page covers the screen as a film does, and as close to it: no canvas behind either.
+    val page = stormAmpShown && playing?.plan == null
+    val wanted =
+        Triple(environment, if (page) CinemaLayout.page(settings) else screenPlace(), page || playing?.plan != null)
     if (wanted == surroundFor) return
     surroundFor = wanted
     // Waits for a slider to settle, because every size needs a new mesh.
@@ -864,8 +996,9 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
         VideoSurfacePanelRegistration(
             id,
             surfaceConsumer = { _, surface ->
-              player.setSurface(surface)
+              // A surface that arrives for a screen already replaced is not the film's.
               screen?.takeIf { it.id == id }?.let {
+                player.setSurface(surface)
                 it.surface = surface
                 updateScreen()
               }
@@ -1028,8 +1161,14 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
   }
 
   companion object {
+    private const val PADLOCK_MS = 1_800L
     /** The StormAmp panel's own width, in metres (ImmersiveActivity's panel), scaled to the screen's. */
     const val STORMAMP_WIDTH = 1.6f
+    /** The player bar panel's own size, in metres, with room for a settings sheet. */
+    const val BAR_WIDTH = 0.8f
+    const val BAR_HEIGHT = 0.495f
+    /** Frames to wait for a head height that makes sense: about two seconds at 72 a second. */
+    private const val HEAD_TRIES = 144
     /** Size in metres of the parts that are skipped when out of view. */
     private const val BLOCK = 6f
 

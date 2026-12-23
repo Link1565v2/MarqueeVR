@@ -23,14 +23,16 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 
 /** A StormAmp this device is signed in to: its address, and the Plex server it plays from, once known. */
 @Serializable
@@ -43,8 +45,15 @@ data class StormAmpState(
     val connections: List<Connected> = emptyList(),
     /** StormAmps the last look found that this device isn't signed in to. */
     val found: List<String> = emptyList(),
+    /**
+     * For a StormAmp offered at an address other than the one it answered on (it named its own web address):
+     * the address offered, to the address on the home network that pointed there.
+     */
+    val foundVia: Map<String, String> = emptyMap(),
     /** The StormAmp being asked about, or connected to now. */
     val address: String? = null,
+    /** Where the StormAmp being asked about was found, when that isn't [address]; for the question to say. */
+    val via: String? = null,
     /** The Plex account it would sign in as, for the question. */
     val account: String? = null,
     /** An address typed by the viewer. */
@@ -57,7 +66,7 @@ data class StormAmpState(
 ) {
   data class Connected(
       val address: String,
-      /** True: it plays from the Plex server open in Marquee VR; false: from another; null: not known yet. */
+      /** True: it plays from the Plex server open in StormLight; false: from another; null: not known yet. */
       val samePlex: Boolean?,
   )
 
@@ -73,7 +82,7 @@ data class StormAmpState(
 }
 
 /**
- * Marquee VR's links to StormAmp, the music player for a Plex server: finds every StormAmp on the home network
+ * StormLight's links to StormAmp, the music player for a Plex server: finds every StormAmp on the home network
  * (as StormAmp's own apps do: each address on this network's /24 asked for /api/find on port 8765), asks the
  * viewer once for each, then hands that StormAmp the Plex sign-in (its /api/marquee/signin), which gives back a
  * sign-in of its own for the page. Each StormAmp's sign-in is kept, with the Plex server it plays from (its
@@ -89,17 +98,29 @@ class StormAmpLink(
     private val plexToken: () -> String?,
     /** The Plex account's name, for the question (AppModel.accountName). */
     private val accountName: suspend () -> String?,
-    /** The Plex server open in Marquee VR now (AppModel.serverId). */
+    /** The Plex server open in StormLight now (AppModel.serverId). */
     private val plexServer: () -> String?,
     /** This device's name for StormAmp's list: "Marquee VR on Quest" or "Marquee VR on PC". */
     private val device: String,
     /** Sets a StormAmp's sign-in cookie in the platform's browser, or with null clears it. */
     private val setCookie: (address: String, cookie: String?) -> Unit,
 ) {
+  // Redirects aren't followed: the sign-in and the cookie go to the address the viewer saw, or nowhere. Each
+  // call also has an end, so an address that answers a byte at a time can't hold a look open.
   private val http =
-      OkHttpClient.Builder().connectTimeout(4, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS).build()
+      OkHttpClient.Builder()
+          .connectTimeout(4, TimeUnit.SECONDS)
+          .readTimeout(15, TimeUnit.SECONDS)
+          .callTimeout(25, TimeUnit.SECONDS)
+          .followRedirects(false)
+          .followSslRedirects(false)
+          .build()
   private val quick =
-      http.newBuilder().connectTimeout(700, TimeUnit.MILLISECONDS).readTimeout(1500, TimeUnit.MILLISECONDS).build()
+      http.newBuilder()
+          .connectTimeout(700, TimeUnit.MILLISECONDS)
+          .readTimeout(1500, TimeUnit.MILLISECONDS)
+          .callTimeout(3, TimeUnit.SECONDS)
+          .build()
   private val json = Json { ignoreUnknownKeys = true }
   private val links = ArrayList(load())
   private val _state = MutableStateFlow(StormAmpState(connections = listed()))
@@ -135,14 +156,20 @@ class StormAmpLink(
   /** Looks for every StormAmp: the home network, and the addresses that answered before. */
   fun find() {
     job?.cancel()
-    _state.update { it.copy(step = StormAmpState.Step.Finding, error = null, found = emptyList()) }
+    _state.update {
+      it.copy(step = StormAmpState.Step.Finding, error = null, found = emptyList(), foundVia = emptyMap())
+    }
+    // (read here, not on the thread that looks: the list can change while it does)
+    val known = links.map { it.address }
+    val before = (known + store.get(KEY_FOUND).orEmpty().split(' ').filter { it.isNotBlank() }).distinct()
     job =
         scope.launch {
-          val all = withContext(Dispatchers.IO) { look() }
-          val known = all.filter { it in links.map(StormAmpConnection::address) }
-          val fresh = all - known.toSet()
+          val answers = withContext(Dispatchers.IO) { look(before) }
+          val all = answers.map { it.address }.distinct()
+          val fresh = all.filter { address -> links.none { it.address == address } }
+          val via = answers.filter { it.via != null && it.address in fresh }.associate { it.address to it.via!! }
           store.set(KEY_FOUND, all.joinToString(" ").ifEmpty { null })
-          _state.update { it.copy(step = StormAmpState.Step.Found, found = fresh) }
+          _state.update { it.copy(step = StormAmpState.Step.Found, found = fresh, foundVia = via) }
         }
   }
 
@@ -169,11 +196,11 @@ class StormAmpLink(
             _state.update {
               it.copy(step = StormAmpState.Step.Found, error = "StormAmp didn't answer at $address.")
             }
-          } else if (links.any { it.address == found }) {
+          } else if (links.any { it.address == found.address }) {
             _state.update { it.copy(step = StormAmpState.Step.Idle, typed = "") }
-            show(found)
+            show(found.address)
           } else {
-            ask(found)
+            ask(found.address, found.via)
           }
         }
   }
@@ -181,24 +208,28 @@ class StormAmpLink(
   /** Picking a StormAmp from the list: the question, before anything is sent. */
   fun choose(address: String) {
     job?.cancel()
-    job = scope.launch { ask(address) }
+    job = scope.launch { ask(address, _state.value.foundVia[address]) }
   }
 
-  private suspend fun ask(address: String) {
+  private suspend fun ask(address: String, via: String?) {
     val name = accountName()
-    _state.update { it.copy(step = StormAmpState.Step.Asking, address = address, account = name, error = null) }
+    _state.update {
+      it.copy(step = StormAmpState.Step.Asking, address = address, via = via, account = name, error = null)
+    }
   }
 
   /** "Not now": nothing is sent; asked again next time. */
-  fun notNow() = _state.update { it.copy(step = StormAmpState.Step.Idle, address = null, error = null) }
+  fun notNow() = _state.update { it.copy(step = StormAmpState.Step.Idle, address = null, via = null, error = null) }
 
   /** "Connect": the one time the Plex sign-in goes to this StormAmp. */
   fun connect() {
+    // A second press while the first is on its way would send the sign-in twice.
+    if (_state.value.step == StormAmpState.Step.Connecting) return
     val address = _state.value.address ?: return
     val token = plexToken() ?: return
     if (!sendable(address)) {
       _state.update {
-        it.copy(error = "Marquee VR only signs in to StormAmp over https or on your home network.")
+        it.copy(error = "StormLight only signs in to StormAmp over https or on your home network.")
       }
       return
     }
@@ -216,13 +247,18 @@ class StormAmpLink(
                   step = StormAmpState.Step.Idle,
                   connections = listed(),
                   found = it.found - address,
+                  foundVia = it.foundVia - address,
                   address = null,
+                  via = null,
                   typed = "",
                   showing = address,
               )
             }
           } catch (e: IOException) {
             _state.update { it.copy(step = StormAmpState.Step.Asking, error = e.message ?: "StormAmp couldn't be reached.") }
+          } catch (_: IllegalArgumentException) {
+            // (an address or a reply nothing could be made of: back to the question, not left on "Connecting")
+            _state.update { it.copy(step = StormAmpState.Step.Asking, error = "StormAmp couldn't be reached.") }
           }
         }
   }
@@ -241,9 +277,31 @@ class StormAmpLink(
                 .post(ByteArray(0).toRequestBody())
                 .build()
         http.newCall(request).execute().close()
-      } catch (_: IOException) {
+      } catch (_: Exception) {
         // Signed out here anyway; StormAmp's owner can sign it out there too (Services › Marquee VR).
       }
+    }
+  }
+
+  /**
+   * Signs this device out of every StormAmp and forgets them all, with the addresses found before: for when the
+   * viewer signs out of Plex, so the next person here doesn't open the last one's music.
+   */
+  fun disconnectAll() {
+    job?.cancel()
+    links.map { it.address }.forEach { disconnect(it) }
+    store.set(KEY_FOUND, null)
+    _state.update {
+      it.copy(
+          step = StormAmpState.Step.Idle,
+          found = emptyList(),
+          foundVia = emptyMap(),
+          address = null,
+          via = null,
+          account = null,
+          typed = "",
+          error = null,
+      )
     }
   }
 
@@ -278,8 +336,8 @@ class StormAmpLink(
                 .build()
         http.newCall(request).execute().use { response ->
           if (!response.isSuccessful) return null
-          val session = Json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject
-          session["loggedIn"]?.jsonPrimitive?.content == "true"
+          val session = Json.parseToJsonElement(response.capped()).jsonObject
+          session.text("loggedIn") == "true"
         }
       } catch (_: Exception) {
         null
@@ -294,7 +352,7 @@ class StormAmpLink(
     }
   }
 
-  /** The list again, as the Plex server open now sees it (Marquee VR may have changed server). */
+  /** The list again, as the Plex server open now sees it (StormLight may have changed server). */
   fun refresh() = _state.update { it.copy(connections = listed()) }
 
   private fun listed(): List<StormAmpState.Connected> {
@@ -339,10 +397,16 @@ class StormAmpLink(
             }
             .toString()
             .toRequestBody("application/json".toMediaType())
-    val request = Request.Builder().url("$address/api/marquee/signin").header("X-PPE", "1").post(body).build()
+    val request =
+        try {
+          Request.Builder().url("$address/api/marquee/signin").header("X-PPE", "1").post(body).build()
+        } catch (_: IllegalArgumentException) {
+          throw IOException("$address isn't an address StormLight can use.")
+        }
     val cookie =
         http.newCall(request).execute().use { response ->
-          val answer = runCatching { Json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject }.getOrNull()
+          val text = response.capped()
+          val answer = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
           if (!response.isSuccessful) throw IOException(answer.text("error") ?: "StormAmp said no (${response.code}).")
           answer.text("cookie") ?: throw IOException("StormAmp didn't send a sign-in.")
         }
@@ -355,42 +419,59 @@ class StormAmpLink(
         val request =
             Request.Builder().url("$address/api/session").header("X-PPE", "1").header("Cookie", cookie.substringBefore(';')).build()
         http.newCall(request).execute().use { response ->
-          val session = Json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject
+          if (!response.isSuccessful) return null
+          val session = Json.parseToJsonElement(response.capped()).jsonObject
           (session["plex"] as? JsonObject).text("id")
         }
       } catch (_: Exception) {
         null
       }
 
-  private fun JsonObject?.text(key: String) = this?.get(key)?.jsonPrimitive?.content?.takeIf { it != "null" }
+  /** The text or number under [key]; null when it's missing, null, or something else (a list, an object). */
+  private fun JsonObject?.text(key: String) = (this?.get(key) as? JsonPrimitive)?.content?.takeIf { it != "null" }
+
+  /**
+   * A reply's text. Nothing StormAmp says here is long, so one that runs past [MAX_REPLY] is given up on
+   * rather than read into memory: any address on the network can be the one answering.
+   */
+  private fun Response.capped(): String {
+    val source = body?.source() ?: return ""
+    if (source.request(MAX_REPLY + 1)) throw IOException("StormAmp sent more than StormLight expected.")
+    return source.readUtf8()
+  }
+
+  /** A StormAmp that answered: the address to use for it, and where it was found when that's another address. */
+  private class Answer(val address: String, val via: String?)
 
   /**
    * The address to use for the StormAmp answering at [address], or null: its https web address when it has one
-   * and that answers from here, otherwise the address it answered on.
+   * and that answers from here, otherwise the address it answered on. A web address is only the answerer's word,
+   * so where it was found is kept with it, for the question to show.
    */
-  private fun probe(address: String): String? {
+  private fun probe(address: String): Answer? {
     val answer = findAt(address, quick) ?: findAt(address, http) ?: return null
-    val web = answer.text("web")
-    return if (web != null && web.startsWith("https://") && findAt(web, http) != null) web else address
+    val web = answer.text("web")?.trimEnd('/')
+    return if (web != null && web != address && web.startsWith("https://") && findAt(web, http) != null) {
+      Answer(web, via = address)
+    } else Answer(address, via = null)
   }
 
   private fun findAt(address: String, client: OkHttpClient): JsonObject? =
       try {
         client.newCall(Request.Builder().url("$address/api/find").build()).execute().use { response ->
           if (!response.isSuccessful) return null
-          Json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject.takeIf { it.text("app") == "StormAmp" }
+          Json.parseToJsonElement(response.capped()).jsonObject.takeIf { it.text("app") == "StormAmp" }
         }
       } catch (_: Exception) {
         null
       }
 
   /**
-   * Every StormAmp answering: the ones signed in to and found before, then each address on this device's own
-   * home network (its /24), 48 at a time. Each by the address to use for it, once.
+   * Every StormAmp answering: the ones signed in to and found before ([before]), then each address on this
+   * device's own home network (its /24), 48 at a time. Each by the address to use for it.
    */
-  private suspend fun look(): List<String> = coroutineScope {
+  private suspend fun look(before: List<String>): List<Answer> = coroutineScope {
     val gate = Semaphore(48)
-    val before = (links.map { it.address } + store.get(KEY_FOUND).orEmpty().split(' ').filter { it.isNotBlank() }).distinct()
     val own = homeAddresses()
     val nearby = own.flatMap { mine -> (1..254).map { "${mine.substringBeforeLast('.')}.$it" }.filter { it != mine } }.distinct()
     val candidates = before + nearby.map { "http://$it:$PORT" }.filter { it !in before }
@@ -401,7 +482,6 @@ class StormAmpLink(
         .map { async(Dispatchers.IO) { probe(it) } }
         .awaitAll()
         .filterNotNull()
-        .distinct()
   }
 
   companion object {
@@ -411,6 +491,7 @@ class StormAmpLink(
     private const val KEY_DEVICE = "stormamp_device_id"
     private const val OLD_ADDRESS = "stormamp_address"
     private const val OLD_COOKIE = "stormamp_cookie"
+    private const val MAX_REPLY = 64 * 1024L
 
     /** This device's IPv4 addresses on a home network (10.x, 172.16-31.x, 192.168.x). */
     fun homeAddresses(): List<String> =
@@ -426,12 +507,20 @@ class StormAmpLink(
           emptyList()
         }
 
-    /** True when a Plex token may go to [address]: https anywhere, or plain http only to the home network. */
+    /**
+     * True when a Plex token may go to [address]: https anywhere, or plain http only to the home network. The
+     * address is read the way the request will read it, so a name that only starts like a home address
+     * (10.0.0.1.example.com), or one hiding its host behind a sign-in (10.0.0.1:x@example.com), doesn't pass.
+     */
     fun sendable(address: String): Boolean {
-      if (address.startsWith("https://")) return true
-      val host = address.removePrefix("http://").substringBefore('/').substringBefore(':')
-      val parts = host.split('.').mapNotNull { it.toIntOrNull() }
-      if (parts.size != 4) return false
+      val url = address.toHttpUrlOrNull() ?: return false
+      if (url.isHttps) return true
+      if (url.username.isNotEmpty() || url.password.isNotEmpty()) return false
+      // Exactly four numbers, 0 to 255: nothing else is a home network address.
+      val labels = url.host.split('.')
+      if (labels.size != 4 || labels.any { it.length !in 1..3 || !it.all { c -> c in '0'..'9' } }) return false
+      val parts = labels.map { it.toInt() }
+      if (parts.any { it > 255 }) return false
       return parts[0] == 10 || (parts[0] == 172 && parts[1] in 16..31) || (parts[0] == 192 && parts[1] == 168) ||
           parts[0] == 127
     }

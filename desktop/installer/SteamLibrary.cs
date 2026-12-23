@@ -1,6 +1,6 @@
-// Marquee VR in Steam's library, as a non-Steam game that starts in VR.
+// StormLight in Steam's library, as a non-Steam game that starts in VR.
 // Steam keeps those in userdata\<account>\config\shortcuts.vdf, a small binary file of nested
-// maps. Every field already there is kept as it was; only Marquee VR's entry is added or changed.
+// maps. Every field already there is kept as it was; only StormLight's entry is added or changed.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -14,7 +14,7 @@ using System.Threading;
 using Microsoft.Win32;
 
 static class SteamLibrary {
-  const string Title = "Marquee VR";
+  const string Title = "StormLight";
   const string LaunchOptions = "--play";
 
   /** Steam's folder, or null where it isn't installed. */
@@ -62,7 +62,7 @@ static class SteamLibrary {
     return files;
   }
 
-  /** Adds Marquee VR to every account's library, or brings the entry already there up to date. */
+  /** Adds StormLight to every account's library, or brings the entry already there up to date. */
   public static int Add(string exe, bool vrLibrary) {
     int changed = 0;
     foreach (string file in Files()) {
@@ -74,22 +74,25 @@ static class SteamLibrary {
     return changed;
   }
 
-  /** Takes Marquee VR out of every account's library. */
+  /** Takes StormLight out of every account's library. */
   public static void Remove(string folder) {
-    foreach (string file in Files()) {
-      if (!File.Exists(file)) continue;
-      Node root = Read(file);
-      List<Node> list = Shortcuts(root);
-      List<Node> ours = list.FindAll(entry => IsOurs(entry, folder));
-      if (ours.Count == 0) continue;
-      foreach (Node entry in ours) {
-        Node id = Find(entry, "appid");
-        if (id != null && id.Type == 2) Artwork.Delete(Path.Combine(Path.GetDirectoryName(file), "grid"), unchecked((uint) (int) id.Value));
-      }
-      list.RemoveAll(entry => IsOurs(entry, folder));
-      for (int i = 0; i < list.Count; i++) list[i].Name = i.ToString();
-      Save(file, root);
+    foreach (string file in Files()) RemoveFrom(file, folder);
+  }
+
+  /** Takes the entry out of one account's file, and leaves a file without it untouched. */
+  public static void RemoveFrom(string file, string folder) {
+    if (!File.Exists(file)) return;
+    Node root = Read(file);
+    List<Node> list = Shortcuts(root);
+    List<Node> ours = list.FindAll(entry => IsOurs(entry, folder));
+    if (ours.Count == 0) return;
+    foreach (Node entry in ours) {
+      Node id = Find(entry, "appid");
+      if (id != null && id.Type == 2) Artwork.Delete(Path.Combine(Path.GetDirectoryName(file), "grid"), unchecked((uint) (int) id.Value));
     }
+    list.RemoveAll(entry => IsOurs(entry, folder));
+    for (int i = 0; i < list.Count; i++) list[i].Name = i.ToString();
+    Save(file, root);
   }
 
   /** Adds or updates the entry in one account's file, and returns the game's id in Steam. */
@@ -115,7 +118,7 @@ static class SteamLibrary {
     Set(entry, 2, "AllowDesktopConfig", 1);
     Set(entry, 2, "AllowOverlay", 1);
     // "Include in VR Library": listed in SteamVR's library in the headset, though Steam then
-    // calls it a VR game. Marquee VR works without a headset either way.
+    // calls it a VR game. StormLight works without a headset either way.
     Set(entry, 2, "OpenVR", vrLibrary ? 1 : 0);
     Set(entry, 2, "Devkit", null);
     Set(entry, 1, "DevkitGameID", null);
@@ -142,11 +145,13 @@ static class SteamLibrary {
     Process.Start(exe);
   }
 
-  /** An entry made for Marquee VR: by this setup, or by hand with Add a Non-Steam Game. */
+  /** An entry made for StormLight: by this setup, or by hand with Add a Non-Steam Game. */
   static bool IsOurs(Node entry, string folder) {
     string exe = (Value(entry, "Exe") ?? Value(entry, "exe") ?? "").Trim('"');
     if (exe.Length == 0) return false;
-    if (!string.Equals(Path.GetFileName(exe), "MarqueeVR.exe", StringComparison.OrdinalIgnoreCase)) return false;
+    string file = Path.GetFileName(exe);
+    if (!string.Equals(file, Setup.Exe, StringComparison.OrdinalIgnoreCase)
+        && !string.Equals(file, Setup.OldExe, StringComparison.OrdinalIgnoreCase)) return false;
     return folder == null || string.Equals(Path.GetDirectoryName(exe).TrimEnd('\\'), folder.TrimEnd('\\'),
         StringComparison.OrdinalIgnoreCase) || Value(entry, "AppName") == Title;
   }
@@ -241,7 +246,9 @@ static class SteamLibrary {
       writer.Write(child.Type);
       WriteText(writer, child.Name);
       switch (child.Type) {
-        case 0: WriteMap(writer, child.Children); writer.Write((byte) 8); break;
+        // WriteMap ends the map itself. A second end here closed the list around it early, and
+        // Steam then dropped every game after the first.
+        case 0: WriteMap(writer, child.Children); break;
         case 1: WriteText(writer, (string) child.Value); break;
         case 2: writer.Write((int) child.Value); break;
         case 3: writer.Write((float) child.Value); break;

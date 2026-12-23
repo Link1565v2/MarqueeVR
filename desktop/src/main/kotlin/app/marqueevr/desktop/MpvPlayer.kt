@@ -18,7 +18,7 @@ import org.lwjgl.glfw.GLFW.glfwGetProcAddress
  * Plays a [PlaybackPlan] with libmpv. [Player] functions run on the UI thread, and the `render`
  * functions on the graphics thread. [onUi] hands mpv's events to the UI thread.
  */
-class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player {
+class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player, app.marqueevr.scene.VideoSource {
   lateinit var model: AppModel
 
   private val lib = LibMpv.load()
@@ -66,7 +66,7 @@ class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player {
             "cache" to "yes",
             "demuxer-max-bytes" to "256MiB",
             "demuxer-readahead-secs" to "60",
-            "audio-client-name" to "Marquee VR",
+            "audio-client-name" to "StormLight",
         )
         .forEach { (name, value) -> check(lib.mpv_set_option_string(mpv, name, value), name) }
     check(lib.mpv_initialize(mpv), "start")
@@ -169,10 +169,10 @@ class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player {
       )
 
   /** True when a new picture is due. */
-  fun hasNewFrame(): Boolean =
+  override fun hasNewFrame(): Boolean =
       renderer?.let { lib.mpv_render_context_update(it) and LibMpv.UPDATE_FRAME != 0L } ?: false
 
-  fun render(framebuffer: Int, width: Int, height: Int, format: Int) {
+  override fun render(framebuffer: Int, width: Int, height: Int, format: Int) {
     fbo.setInt(0, framebuffer)
     fbo.setInt(4, width)
     fbo.setInt(8, height)
@@ -182,6 +182,7 @@ class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player {
 
   /** Call on the graphics thread, last. */
   fun close() {
+    closed = true
     renderer?.let(lib::mpv_render_context_free)
     renderer = null
     closing = true
@@ -191,6 +192,13 @@ class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player {
   }
 
   @Volatile private var closing = false
+
+  /**
+   * Set as closing starts. After it, set, get and command do nothing: a call from another thread
+   * that arrives late (a sound device changing, the UI's last word) must not reach an mpv that has
+   * been destroyed.
+   */
+  @Volatile private var closed = false
 
   // ---- Events ----
 
@@ -267,6 +275,7 @@ class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player {
       check(lib.mpv_observe_property(mpv, 0, name, format), name)
 
   private fun set(name: String, value: String) {
+    if (closed) return
     lib.mpv_set_property_string(mpv, name, value)
   }
 
@@ -275,6 +284,7 @@ class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player {
    * names Java gives), or Windows' default for null or one mpv doesn't list.
    */
   fun setAudioDevice(description: String?) {
+    if (closed) return
     val list = get("audio-device-list")?.let { runCatching { kotlinx.serialization.json.Json.parseToJsonElement(it) }.getOrNull() }
     val device =
         (list as? kotlinx.serialization.json.JsonArray)?.firstNotNullOfOrNull { entry ->
@@ -287,11 +297,14 @@ class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player {
   }
 
   fun get(name: String): String? =
-      lib.mpv_get_property_string(mpv, name)?.let { text ->
-        text.getString(0, "UTF-8").also { lib.mpv_free(text) }
-      }
+      if (closed) null
+      else
+          lib.mpv_get_property_string(mpv, name)?.let { text ->
+            text.getString(0, "UTF-8").also { lib.mpv_free(text) }
+          }
 
   private fun command(vararg args: String) {
+    if (closed) return
     val result = lib.mpv_command(mpv, arrayOf(*args, null))
     if (result < 0) System.err.println("mpv: ${args[0]}: ${lib.mpv_error_string(result)}")
   }

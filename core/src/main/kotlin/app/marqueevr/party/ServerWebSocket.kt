@@ -24,7 +24,10 @@ class ServerWebSocket private constructor(
   /** The next message, or null once the other end has closed. */
   fun read(): ByteArray? {
     var parts: java.io.ByteArrayOutputStream? = null
+    var frames = 0
     while (true) {
+      // Pings and empty pieces must not keep this going for ever without a message coming out.
+      if (++frames > MAX_FRAMES) throw IOException("Too many frames without a message")
       val first = input.read()
       if (first < 0) return null
       val second = input.read()
@@ -36,6 +39,8 @@ class ServerWebSocket private constructor(
       var length = (second and 0x7F).toLong()
       if (length == 126L) length = number(2) else if (length == 127L) length = number(8)
       if (length < 0 || length > MAX_MESSAGE) throw IOException("Message too large")
+      // Pings, pongs and closes are short and whole (RFC 6455, 5.5).
+      if (opcode >= CLOSE && (length > 125 || !fin)) throw IOException("Bad control frame")
       val mask = if (masked) bytes(4) else null
       val payload = bytes(length.toInt())
       if (mask != null) for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
@@ -48,6 +53,7 @@ class ServerWebSocket private constructor(
         PONG -> {}
         CONTINUATION, TEXT, BINARY -> {
           if (fin && parts == null) return payload
+          if (payload.isEmpty() && !fin) continue
           val joined = parts ?: java.io.ByteArrayOutputStream().also { parts = it }
           joined.write(payload)
           if (joined.size() > MAX_MESSAGE) throw IOException("Message too large")
@@ -104,6 +110,8 @@ class ServerWebSocket private constructor(
   companion object {
     /** The largest message anyone sends is a handful of thrown popcorn, a few kilobytes. */
     const val MAX_MESSAGE = 16 * 1024
+    /** Frames read for one message: a few pieces and the odd ping, never hundreds. */
+    private const val MAX_FRAMES = 64
     private const val CONTINUATION = 0x0
     private const val TEXT = 0x1
     private const val BINARY = 0x2
@@ -142,8 +150,11 @@ class ServerWebSocket private constructor(
           }.toMap()
       val key = headers["sec-websocket-key"]
       val upgrade = headers["upgrade"]?.lowercase() == "websocket"
-      if (!upgrade || key == null) {
-        val body = "Marquee VR room. Join it from Marquee VR.\n".toByteArray()
+      // Only web pages send an Origin; StormLight doesn't. A page open in someone's browser has no
+      // business in a room, so it gets the same plain answer as any other visit.
+      val fromPage = headers.containsKey("origin")
+      if (!upgrade || key == null || fromPage || !lines.firstOrNull().orEmpty().startsWith("GET ")) {
+        val body = "StormLight room. Join it from StormLight.\n".toByteArray()
         output.write(
             ("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.size}\r\n" +
                     "Connection: close\r\n\r\n")

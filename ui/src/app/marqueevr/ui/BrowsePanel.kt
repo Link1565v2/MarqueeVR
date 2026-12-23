@@ -3,7 +3,9 @@ package app.marqueevr.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -31,16 +33,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Chair
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
-import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -49,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -73,6 +77,15 @@ import app.marqueevr.stormamp.StormAmpState
 import app.marqueevr.party.Together
 import app.marqueevr.cinema.Environment
 import app.marqueevr.plex.MediaItem
+
+/**
+ * True on a phone's screen, which is too narrow for the sidebar beside the pages, or (held sideways) too low for
+ * the sidebar's rows. The headsets' and the PC's menus are never this small, and look the same as ever.
+ */
+internal val LocalCompact = compositionLocalOf { false }
+
+/** True when the menu is as narrow as a phone held upright. */
+internal val LocalNarrow = compositionLocalOf { false }
 
 @Composable
 fun BrowsePanel(
@@ -90,21 +103,24 @@ fun BrowsePanel(
   // The menu colour or sound page, over whatever page was open; going anywhere closes it.
   var side by remember { mutableStateOf<SidePage?>(null) }
   LaunchedEffect(state.route) { side = null }
-  Box(Modifier.fillMaxSize().clip(PanelShape).background(Palette.Background)) {
+  BoxWithConstraints(Modifier.fillMaxSize().clip(PanelShape).background(Palette.Background)) {
+    val narrow = maxWidth < 600.dp
+    val compact = narrow || maxHeight < 480.dp
+    CompositionLocalProvider(LocalCompact provides compact, LocalNarrow provides narrow) {
     when (val route = state.route) {
       is Route.SignIn -> SignIn(route, model)
       is Route.PickServer -> PickServer(route, model)
       else ->
           CompositionLocalProvider(LocalPointerKeyboard provides keyboard) {
-          Row(Modifier.fillMaxSize()) {
-            Sidebar(state, model, environments, together != null, sound != null, stormAmp, side, { side = null }) {
-              side = if (side == it) null else it
-            }
-            Column(Modifier.weight(1f).fillMaxHeight()) {
+          val pages: @Composable (Modifier) -> Unit = { modifier ->
+            Column(modifier) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
-              if (side == SidePage.Colours) MenuColourPage(model) { side = null }
+              if (side == SidePage.Settings) SettingsPage(state, model, sound != null) { side = it }
+              else if (side == SidePage.Colours) MenuColourPage(model) { side = SidePage.Settings }
               else if (side == SidePage.Sound && sound != null) SoundPage(sound)
               else if (side == SidePage.Libraries) LibrariesPage(state, model)
+              else if (side == SidePage.PlayerBar) PlayerBarPage(model)
+              else if (side == SidePage.Buttons) ButtonsPage(model)
               else if (side == SidePage.StormAmp && stormAmp != null) StormAmpPage(stormAmp)
               else when (route) {
                 is Route.Together -> if (together != null) TogetherPage(together)
@@ -123,7 +139,21 @@ fun BrowsePanel(
             }
             }
           }
+          if (compact) {
+            Column(Modifier.fillMaxSize()) {
+              TopStrip(state, model, together != null, side, { side = null }) { side = if (side == it) null else it }
+              pages(Modifier.weight(1f).fillMaxWidth())
+            }
+          } else {
+            Row(Modifier.fillMaxSize()) {
+              Sidebar(state, model, environments, together != null, stormAmp, side, { side = null }) {
+                side = if (side == it) null else it
+              }
+              pages(Modifier.weight(1f).fillMaxHeight())
+            }
           }
+          }
+    }
     }
   }
 }
@@ -141,13 +171,20 @@ private fun TypingKeys(state: BrowseState, model: AppModel, together: Together?)
 }
 
 /** Pages of the app's own, opened from the sidebar over the Plex pages. */
-internal enum class SidePage { Sound, Colours, Libraries, StormAmp }
+internal enum class SidePage { Settings, Sound, Colours, Libraries, StormAmp, PlayerBar, Buttons }
+
+/** The pages reached through Settings, which stays lit in the sidebar while one of them is open. */
+private val SettingsPages = SidePage.entries.toSet() - SidePage.StormAmp
+
 
 // ---- Signing in ----
 
 @Composable
 private fun SignIn(route: Route.SignIn, model: AppModel) = Centered {
-  Label("Link your Plex account", size = 34, weight = FontWeight.SemiBold)
+  val compact = LocalCompact.current
+  BrandLogo(if (compact) 44.dp else 64.dp)
+  Spacer(Modifier.height(if (compact) 20.dp else 32.dp))
+  Label("Link your Plex account", size = if (compact) 26 else 34, weight = FontWeight.SemiBold)
   Spacer(Modifier.height(16.dp))
   val code = route.code
   val error = route.error
@@ -159,20 +196,31 @@ private fun SignIn(route: Route.SignIn, model: AppModel) = Centered {
     }
     code == null -> CircularProgressIndicator()
     else -> {
-      Label("On your phone or computer, go to plex.tv/link and enter:", color = Palette.Muted)
-      Spacer(Modifier.height(24.dp))
-      Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+      Label(
+          if (compact) "Go to plex.tv/link and enter:" else "On your phone or computer, go to plex.tv/link and enter:",
+          color = Palette.Muted,
+      )
+      Spacer(Modifier.height(if (compact) 14.dp else 24.dp))
+      Row(horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 14.dp)) {
         code.uppercase().forEach { letter ->
           Box(
-              Modifier.size(92.dp, 116.dp).clip(CardShape).background(Palette.Raised2),
+              Modifier.size(if (compact) 60.dp else 92.dp, if (compact) 76.dp else 116.dp)
+                  .clip(CardShape)
+                  .background(Palette.Raised2),
               contentAlignment = Alignment.Center,
           ) {
-            Label("$letter", size = 60, weight = FontWeight.Bold, color = Palette.Bulb)
+            Label("$letter", size = if (compact) 40 else 60, weight = FontWeight.Bold, color = Palette.Bulb)
           }
         }
       }
-      Spacer(Modifier.height(24.dp))
-      Label("This screen continues by itself once the code is entered.", color = Palette.Muted)
+      Spacer(Modifier.height(if (compact) 14.dp else 24.dp))
+      if (compact) {
+        // The phone is the device the code would be typed on, so it can open the page itself.
+        val links = LocalUriHandler.current
+        Pill("Open plex.tv/link", selected = true) { runCatching { links.openUri("https://plex.tv/link") } }
+        Spacer(Modifier.height(14.dp))
+      }
+      Label("This screen continues by itself once the code is entered.", color = Palette.Muted, lines = 2)
     }
   }
 }
@@ -181,8 +229,9 @@ private fun SignIn(route: Route.SignIn, model: AppModel) = Centered {
 private fun PickServer(route: Route.PickServer, model: AppModel) = Centered {
   Label(
       if (route.busy) "Connecting to your Plex server" else "Choose a Plex server",
-      size = 34,
+      size = if (LocalNarrow.current) 24 else 34,
       weight = FontWeight.SemiBold,
+      lines = 2,
   )
   Spacer(Modifier.height(20.dp))
   val error = route.error
@@ -218,51 +267,56 @@ private fun Centered(content: @Composable () -> Unit) {
 
 // ---- Navigation ----
 
+/**
+ * What there is to watch, first: Home, Search and the server's libraries, which always keep room for themselves
+ * (the list scrolls). The app's own settings are one row at the bottom.
+ */
 @Composable
 private fun Sidebar(
     state: BrowseState,
     model: AppModel,
     environments: List<Environment>,
     together: Boolean,
-    sound: Boolean,
     stormAmp: StormAmpLink?,
     side: SidePage?,
     onLeave: () -> Unit,
     onSide: (SidePage) -> Unit,
 ) {
-  val colours = side != null
+  val covered = side != null
+  // The places open in the libraries' room, until one is picked or the row is pressed again. The same in every
+  // version of the app, whatever the size of its menu.
+  var places by remember { mutableStateOf(false) }
+  val cinema by model.cinema.collectAsState()
   Column(
       Modifier.width(236.dp).fillMaxHeight().background(Palette.Raised).padding(16.dp),
       verticalArrangement = Arrangement.spacedBy(4.dp),
   ) {
-    Label(
-        "Marquee",
-        Modifier.padding(start = 12.dp, top = 8.dp, bottom = 16.dp),
-        size = 26,
-        weight = FontWeight.Bold,
-        color = Palette.Bulb,
-    )
+    BrandLogo(36.dp, Modifier.padding(start = 8.dp, top = 8.dp, bottom = 16.dp))
     val route = state.route
-    SidebarRow("Home", Icons.Default.Home, route is Route.Home && !colours) { onLeave(); model.openHome() }
-    SidebarRow("Search", Icons.Default.Search, route is Route.Search && !colours) { onLeave(); model.openSearch() }
+    SidebarRow("Home", Icons.Default.Home, route is Route.Home && !covered) { onLeave(); model.openHome() }
+    SidebarRow("Search", Icons.Default.Search, route is Route.Search && !covered) { onLeave(); model.openSearch() }
+    // The libraries have whatever room is left, and scroll.
+    Column(
+        Modifier.weight(1f).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+      if (places) PlaceGrid(model, environments) { places = false }
+      else state.sections.forEach { section ->
+        SidebarRow(
+            section.title,
+            libraryIcon(section.type),
+            (route as? Route.Library)?.section == section && !covered,
+        ) {
+          onLeave()
+          model.openLibrary(section)
+        }
+      }
+    }
     if (together) {
-      SidebarRow("Watch together", Icons.Default.Groups, route is Route.Together && !colours) {
+      SidebarRow("Watch together", Icons.Default.Groups, route is Route.Together && !covered) {
         onLeave()
         model.openTogether()
       }
-    }
-    // Two half rows when there's a Sound page, leaving the libraries room.
-    if (sound) {
-      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        SidebarHalf("Sound", Icons.Default.Headphones, side == SidePage.Sound, Modifier.weight(1f)) {
-          onSide(SidePage.Sound)
-        }
-        SidebarHalf("Colour", Icons.Default.Palette, side == SidePage.Colours, Modifier.weight(1f)) {
-          onSide(SidePage.Colours)
-        }
-      }
-    } else {
-      SidebarRow("Menu colour", Icons.Default.Palette, side == SidePage.Colours) { onSide(SidePage.Colours) }
     }
     if (stormAmp != null) {
       SidebarRow("StormAmp", Icons.Default.LibraryMusic, side == SidePage.StormAmp) {
@@ -270,33 +324,56 @@ private fun Sidebar(
         stormAmp.open()
       }
     }
-    Column(
-        Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-      state.sections.forEach { section ->
-        SidebarRow(
-            section.title,
-            libraryIcon(section.type),
-            (route as? Route.Library)?.section == section && !colours,
-        ) {
-          onLeave()
-          model.openLibrary(section)
-        }
+    SidebarRow(cinema.environment.label, Icons.Default.Chair, places) { places = !places }
+    SidebarRow("Settings", Icons.Default.Settings, side in SettingsPages) { onSide(SidePage.Settings) }
+  }
+}
+
+/**
+ * The sidebar for a phone's screen: Home, Search, the libraries, Watch together and Settings in one row along the
+ * top, which scrolls sideways. Places and StormAmp need the cinema, which a phone doesn't show.
+ */
+@Composable
+private fun TopStrip(
+    state: BrowseState,
+    model: AppModel,
+    together: Boolean,
+    side: SidePage?,
+    onLeave: () -> Unit,
+    onSide: (SidePage) -> Unit,
+) {
+  val covered = side != null
+  val route = state.route
+  Row(
+      Modifier.fillMaxWidth()
+          .background(Palette.Raised)
+          .horizontalScroll(rememberScrollState())
+          .padding(horizontal = 12.dp, vertical = 8.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Pill("Home", icon = Icons.Default.Home, selected = route is Route.Home && !covered) { onLeave(); model.openHome() }
+    Pill("Search", icon = Icons.Default.Search, selected = route is Route.Search && !covered) {
+      onLeave()
+      model.openSearch()
+    }
+    state.sections.forEach { section ->
+      Pill(
+          section.title,
+          icon = libraryIcon(section.type),
+          selected = (route as? Route.Library)?.section == section && !covered,
+      ) {
+        onLeave()
+        model.openLibrary(section)
       }
     }
-    PlacePicker(model, environments)
-    Label(
-        state.serverName,
-        Modifier.padding(start = 12.dp, top = 8.dp),
-        size = 14,
-        color = Palette.Muted,
-    )
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-      SidebarLink("Change", 6) { model.pickServer() }
-      SidebarLink("Libraries", 6, side == SidePage.Libraries) { onSide(SidePage.Libraries) }
-      SidebarLink("Sign out", 6) { model.signOut() }
+    if (together) {
+      Pill("Watch together", icon = Icons.Default.Groups, selected = route is Route.Together && !covered) {
+        onLeave()
+        model.openTogether()
+      }
     }
+    Pill("Settings", icon = Icons.Default.Settings, selected = side in SettingsPages) { onSide(SidePage.Settings) }
   }
 }
 
@@ -318,31 +395,11 @@ private fun SidebarRow(text: String, icon: ImageVector, selected: Boolean, onCli
   }
 }
 
-/** Half a sidebar row: a smaller icon and label, for two side by side. */
-@Composable
-private fun SidebarHalf(text: String, icon: ImageVector, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
-  val color = if (selected) Palette.Bulb else Palette.Text
-  Row(
-      modifier
-          .clip(CardShape)
-          .background(if (selected) Palette.Raised2 else Color.Transparent)
-          .clickable(onClick = onClick)
-          .heightIn(min = 48.dp)
-          .padding(horizontal = 10.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-  ) {
-    Icon(icon, null, Modifier.size(20.dp), tint = color)
-    Label(text, size = 16, color = color, weight = FontWeight.Medium)
-  }
-}
-
 /** Switches the surroundings, including the see-through view of the real room. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PlacePicker(model: AppModel, environments: List<Environment>) {
+private fun PlaceGrid(model: AppModel, environments: List<Environment>, onPick: () -> Unit) {
   val cinema by model.cinema.collectAsState()
-  Label("Place", Modifier.padding(start = 12.dp, top = 8.dp), size = 14, color = Palette.Muted)
   FlowRow(
       Modifier.padding(top = 4.dp),
       horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -355,7 +412,10 @@ private fun PlacePicker(model: AppModel, environments: List<Environment>) {
           Modifier.weight(1f)
               .clip(CardShape)
               .background(if (selected) Palette.Bulb else Palette.Raised2)
-              .clickable { model.setCinema(cinema.copy(environment = environment)) }
+              .clickable {
+                model.setCinema(cinema.copy(environment = environment))
+                onPick()
+              }
               .heightIn(min = 38.dp),
           contentAlignment = Alignment.Center,
       ) {
@@ -367,20 +427,6 @@ private fun PlacePicker(model: AppModel, environments: List<Environment>) {
         )
       }
     }
-  }
-}
-
-@Composable
-private fun SidebarLink(text: String, padding: Int = 12, selected: Boolean = false, onClick: () -> Unit) {
-  Box(
-      Modifier.clip(CardShape)
-          .background(if (selected) Palette.Raised2 else Color.Transparent)
-          .clickable(onClick = onClick)
-          .heightIn(min = 44.dp)
-          .padding(horizontal = padding.dp),
-      contentAlignment = Alignment.Center,
-  ) {
-    Label(text, size = 14, color = if (selected) Palette.Bulb else Palette.Text)
   }
 }
 
@@ -435,6 +481,16 @@ private val sorts =
 private fun LibraryGrid(route: Route.Library, state: BrowseState, model: AppModel) {
   val grid = state.grid
   Column(Modifier.fillMaxSize()) {
+    if (LocalNarrow.current) {
+      // Too narrow for the title and the three orders side by side.
+      Label(route.section.title, Modifier.padding(20.dp, 14.dp, 20.dp, 6.dp), size = 24, weight = FontWeight.SemiBold)
+      Row(
+          Modifier.horizontalScroll(rememberScrollState()).padding(20.dp, 0.dp, 20.dp, 10.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        sorts.forEach { (key, label) -> Pill(label, selected = grid.sort == key) { model.setSort(key) } }
+      }
+    } else
     Row(
         Modifier.fillMaxWidth().padding(28.dp, 20.dp, 28.dp, 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -462,9 +518,9 @@ private fun LibraryGrid(route: Route.Library, state: BrowseState, model: AppMode
 @Composable
 private fun PosterGrid(items: List<MediaItem>, model: AppModel, onNearEnd: () -> Unit = {}) {
   LazyVerticalGrid(
-      GridCells.Adaptive(150.dp),
+      GridCells.Adaptive(if (LocalNarrow.current) 100.dp else 150.dp),
       Modifier.fillMaxSize(),
-      contentPadding = PaddingValues(28.dp, 8.dp, 28.dp, 28.dp),
+      contentPadding = if (LocalNarrow.current) PaddingValues(16.dp, 8.dp, 16.dp, 20.dp) else PaddingValues(28.dp, 8.dp, 28.dp, 28.dp),
       horizontalArrangement = Arrangement.spacedBy(16.dp),
       verticalArrangement = Arrangement.spacedBy(18.dp),
   ) {
@@ -551,28 +607,47 @@ private fun Empty(text: String) {
 @Composable
 private fun Detail(state: BrowseState, model: AppModel) {
   val item = state.detail ?: return
-  LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(28.dp, 20.dp)) {
+  val narrow = LocalNarrow.current
+  // On a phone the poster is small, and the buttons and the summary go under it at full width.
+  val small = LocalCompact.current
+  LazyColumn(Modifier.fillMaxSize(), contentPadding = if (narrow) PaddingValues(16.dp, 12.dp) else PaddingValues(28.dp, 20.dp)) {
     item {
       RoundButton(Icons.AutoMirrored.Filled.ArrowBack, "Back", size = 48.dp) { model.back() }
       Spacer(Modifier.height(8.dp))
+      val facts =
+          listOfNotNull(
+              item.subline.takeIf { it.isNotEmpty() },
+              item.duration.takeIf { it > 0 && item.isPlayable }?.let(::runtime),
+              item.contentRating,
+              item.media.firstOrNull()?.videoResolution?.let(::resolution),
+              (item.rating ?: item.audienceRating)?.let { "★ $it" },
+          )
+      if (narrow) {
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+          Box(Modifier.size(110.dp, 165.dp).clip(CardShape).background(Palette.Raised2)) {
+            Picture(item.poster, 460, 690, model, Modifier.fillMaxSize())
+          }
+          Column(Modifier.weight(1f)) {
+            Label(item.headline, size = 24, weight = FontWeight.Bold, lines = 3)
+            Label(facts.joinToString("   "), Modifier.padding(top = 6.dp), color = Palette.Muted, lines = 3)
+          }
+        }
+        Spacer(Modifier.height(14.dp))
+      }
       Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+        if (!narrow) {
         Box(
-            Modifier.size(230.dp, 345.dp).clip(CardShape).background(Palette.Raised2),
+            Modifier.size(if (small) 150.dp else 230.dp, if (small) 225.dp else 345.dp).clip(CardShape).background(Palette.Raised2),
         ) {
           Picture(item.poster, 460, 690, model, Modifier.fillMaxSize())
         }
+        }
         Column(Modifier.weight(1f)) {
-          Label(item.headline, size = 34, weight = FontWeight.Bold, lines = 2)
-          val facts =
-              listOfNotNull(
-                  item.subline.takeIf { it.isNotEmpty() },
-                  item.duration.takeIf { it > 0 && item.isPlayable }?.let(::runtime),
-                  item.contentRating,
-                  item.media.firstOrNull()?.videoResolution?.let(::resolution),
-                  (item.rating ?: item.audienceRating)?.let { "★ $it" },
-              )
+          if (!narrow) {
+          Label(item.headline, size = if (small) 26 else 34, weight = FontWeight.Bold, lines = 2)
           Label(facts.joinToString("   "), Modifier.padding(top = 6.dp), color = Palette.Muted)
           Spacer(Modifier.height(18.dp))
+          }
           FlowRow(
               horizontalArrangement = Arrangement.spacedBy(10.dp),
               verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -625,7 +700,8 @@ private fun EpisodeRow(item: MediaItem, model: AppModel) {
       horizontalArrangement = Arrangement.spacedBy(18.dp),
       verticalAlignment = Alignment.CenterVertically,
   ) {
-    Box(Modifier.size(192.dp, 108.dp).clip(CardShape).background(Palette.Raised2)) {
+    val narrow = LocalNarrow.current
+    Box(Modifier.size(if (narrow) 112.dp else 192.dp, if (narrow) 63.dp else 108.dp).clip(CardShape).background(Palette.Raised2)) {
       Picture(item.thumb, 384, 216, model, Modifier.fillMaxSize())
       if (item.progress > 0f) Progress(item.progress, Modifier.align(Alignment.BottomStart))
     }
@@ -640,9 +716,9 @@ private fun EpisodeRow(item: MediaItem, model: AppModel) {
           size = 14,
           color = Palette.Muted,
       )
-      Label(item.summary, size = 15, lines = 2, color = Palette.Muted)
+      if (!narrow) Label(item.summary, size = 15, lines = 2, color = Palette.Muted)
     }
-    RoundButton(Icons.Default.PlayArrow, "Play ${item.title}", primary = true) { model.play(item) }
+    RoundButton(Icons.Default.PlayArrow, "Play ${item.title}", size = if (narrow) 44.dp else 56.dp, primary = true) { model.play(item) }
   }
 }
 

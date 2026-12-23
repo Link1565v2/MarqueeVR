@@ -20,7 +20,10 @@ object Wire {
   const val LEFT = 5
   const val PING = 6
   const val PONG = 7
-  /** To a guest who knows the code: prove you can use this Plex server (its machine id follows). */
+  /**
+   * To a guest who knows the code: prove you can use this Plex server. Its machine id follows, then
+   * [NONCE] random bytes for a [PROOF].
+   */
   const val NEED_PLEX = 8
   /** The guest's answer: their own access token for that one server, checked and then forgotten. */
   const val PLEX = 9
@@ -40,9 +43,54 @@ object Wire {
   const val ROOM = 21
   /** From the host only: the Plex names of everyone invited. */
   const val INVITE = 22
+  /**
+   * The answer to [NEED_PLEX] from the server's own account, instead of [PLEX]: [proof] of knowing
+   * its token, so the token itself never leaves the device. Only a host signed in to the same Plex
+   * account can check it.
+   */
+  const val PROOF = 23
+
+  /** How many random bytes come with [NEED_PLEX]. */
+  const val NONCE = 16
 
   /** The relay passes these on; anything else it answers or drops. */
-  fun isPassed(type: Int) = type in POSE..WATCH
+  fun isPassed(type: Int) = type == POSE || type == VOICE || type == THROW || type == PLACE || type == WATCH
+
+  /**
+   * True when a message a member sent (before the relay stamps it) is the size its type allows.
+   * The relay drops the rest, so one bad message can't trip up everyone who would read it.
+   */
+  fun wellFormed(message: ByteArray): Boolean {
+    val body = message.size - 1
+    return when (message[0].toInt()) {
+      // The place, chair and snacks, three directions, then up to two hands.
+      POSE -> body >= POSE_BODY && (body - POSE_BODY) % HAND == 0 && (body - POSE_BODY) / HAND <= 2 &&
+          message[POSE_BODY].toInt() == (body - POSE_BODY) / HAND
+      VOICE -> body in 3..MAX_VOICE
+      THROW -> body >= 1 && (body - 1) % THROWN == 0 && (body - 1) / THROWN <= MAX_THROWN &&
+          (message[1].toInt() and 0xFF) == (body - 1) / THROWN
+      PLACE -> body == 1
+      WATCH -> body >= 4 * 2 + 17
+      else -> true
+    }
+  }
+
+  private const val POSE_BODY = 1 + 2 + 1 + 3 * 12 + 1
+  private const val HAND = 12 + 1
+  private const val THROWN = 1 + 12 + 12
+  const val MAX_THROWN = 20
+  private const val MAX_VOICE = 4096
+
+  /**
+   * Proof of knowing [token] without sending it: only someone with the same token can make or
+   * check it, and [nonce] makes it good for one asking only.
+   */
+  fun proof(token: String, nonce: ByteArray, code: String): ByteArray {
+    val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+    mac.init(javax.crypto.spec.SecretKeySpec(token.toByteArray(), "HmacSHA256"))
+    mac.update(nonce)
+    return mac.doFinal(code.toByteArray())
+  }
 
   /** Voice and poses are sent many times a second, so a slow connection can lose some. */
   fun isDroppable(type: Int) = type == POSE || type == VOICE

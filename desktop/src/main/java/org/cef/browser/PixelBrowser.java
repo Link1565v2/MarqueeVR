@@ -18,9 +18,9 @@ import org.cef.handler.CefRenderHandler;
 import org.cef.handler.CefScreenInfo;
 
 /**
- * A Chromium page drawn into memory, for Marquee VR's panels: like JCEF's own off-screen browser
+ * A Chromium page drawn into memory, for StormLight's panels: like JCEF's own off-screen browser
  * (CefBrowserOsr), but without its OpenGL window. Each picture goes to {@link Pixels} as BGRA, top row
- * first, which is how Marquee VR's pictures take them. In JCEF's package because the browser class it
+ * first, which is how StormLight's pictures take them. In JCEF's package because the browser class it
  * builds on is only open to it.
  */
 public final class PixelBrowser extends CefBrowser_N implements CefRenderHandler {
@@ -138,6 +138,8 @@ public final class PixelBrowser extends CefBrowser_N implements CefRenderHandler
 
   private int pageWidth;
   private int pageHeight;
+  /** The page with an open list drawn over it; kept between paints, as it's megabytes each time. */
+  private ByteBuffer composed;
 
   @Override
   public synchronized void onPaint(
@@ -156,7 +158,7 @@ public final class PixelBrowser extends CefBrowser_N implements CefRenderHandler
     ByteBuffer out = page;
     if (popup != null && popupPixels != null) {
       // The list drawn over a copy of the page, row by row, clipped to it.
-      out = copy(null, page.rewind(), page.capacity());
+      out = composed = copy(composed, page.rewind(), page.capacity());
       for (int row = 0; row < popup.height; row++) {
         int y = popup.y + row;
         if (y < 0 || y >= pageHeight) continue;

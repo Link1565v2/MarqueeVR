@@ -1,7 +1,7 @@
-// MarqueeVR.exe: starts Marquee VR by the clock (the tray), which opens the cinema.
+// StormLight.exe: starts StormLight by the clock (the tray), which opens the cinema.
 // "--background" starts the tray alone, as Windows does at sign-in.
 // "--play" opens the cinema as a game, from Steam or Virtual Desktop: with the headset, and
-// MarqueeVR.exe keeps running until the cinema closes, so they can tell the game is on.
+// StormLight.exe keeps running until the cinema closes, so they can tell the game is on.
 // Built by make-setup.ps1 with the C# compiler that comes with Windows.
 using System;
 using System.Diagnostics;
@@ -9,8 +9,8 @@ using System.IO;
 using System.Reflection;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("Marquee VR")]
-[assembly: AssemblyProduct("Marquee VR")]
+[assembly: AssemblyTitle("StormLight")]
+[assembly: AssemblyProduct("StormLight")]
 [assembly: AssemblyVersion("0.1.0.0")]
 [assembly: AssemblyFileVersion("0.1.0.0")]
 
@@ -20,7 +20,7 @@ static class Launcher {
     string folder = AppDomain.CurrentDomain.BaseDirectory;
     string java = Path.Combine(folder, @"runtime\bin\javaw.exe");
     if (!File.Exists(java)) {
-      MessageBox.Show("Marquee VR is missing some of its files. Install it again to fix this.", "Marquee VR",
+      MessageBox.Show("StormLight is missing some of its files. Install it again to fix this.", "StormLight",
           MessageBoxButtons.OK, MessageBoxIcon.Error);
       return 1;
     }
@@ -44,7 +44,7 @@ static class Launcher {
         return started.ExitCode;
       }
     } catch (Exception e) {
-      MessageBox.Show("Marquee VR couldn't start: " + e.Message, "Marquee VR", MessageBoxButtons.OK, MessageBoxIcon.Error);
+      MessageBox.Show("StormLight couldn't start: " + e.Message, "StormLight", MessageBoxButtons.OK, MessageBoxIcon.Error);
       return 1;
     }
     return 0;

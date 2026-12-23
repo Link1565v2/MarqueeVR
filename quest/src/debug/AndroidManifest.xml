@@ -4,6 +4,6 @@
     <activity
         android:name=".quest.PreviewActivity"
         android:configChanges="screenSize|screenLayout|orientation|keyboardHidden|keyboard|uiMode|density"
-        android:exported="true" />
+        android:exported="false" />
   </application>
 </manifest>

@@ -67,8 +67,8 @@ class PlexAccount(
   }
 
   /**
-   * Tries every address at once and returns the best one that answers: local network first, then
-   * remote, then Plex's bandwidth-limited relay.
+   * Tries every https address at once and returns the best one that answers: local network first, then
+   * remote, then Plex's bandwidth-limited relay. Plain http addresses are tried only when none of those did.
    */
   suspend fun connect(server: PlexResource, accountToken: String): PlexServer {
     val probe =
@@ -77,38 +77,58 @@ class PlexAccount(
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(4, TimeUnit.SECONDS)
             .build()
-    val reachable = coroutineScope {
-      candidates(server.connections)
-          .map { candidate ->
-            async {
-              val url = candidate.uri.toHttpUrlOrNull() ?: return@async null
-              // Check identity before sending a token, so it only goes to the right machine.
-              val id =
-                  try {
-                    PlexHttp.decode<Envelope>(http.get(url.path("identity"), null, probe))
-                        .container
-                        .machineIdentifier
-                  } catch (_: IOException) {
-                    null // Unreachable, or something other than Plex answered.
-                  }
-              if (id == server.clientIdentifier) candidate to url else null
-            }
-          }
-          .awaitAll()
-          .filterNotNull()
-    }
     val (connection, url) =
-        reachable.minByOrNull { (candidate, _) -> rank(candidate) }
+        reachable(server.connections) { url ->
+          // Check identity before sending a token, so it only goes to the right machine.
+          val id =
+              try {
+                PlexHttp.decode<Envelope>(http.get(url.path("identity"), null, probe))
+                    .container
+                    .machineIdentifier
+              } catch (_: IOException) {
+                null // Unreachable, or something other than Plex answered.
+              }
+          id == server.clientIdentifier
+        }
             ?: throw PlexException(
                 "Couldn't reach ${server.name}. Check that it's on and that you're on the same network.",
             )
-    val token = server.accessToken ?: accountToken
+    // The account's own token is good everywhere on Plex, so it never goes out unencrypted.
+    val token =
+        server.accessToken
+            ?: accountToken.takeIf { url.isHttps }
+            ?: throw PlexException(
+                "${server.name} could only be reached without encryption, and Plex gave no sign-in that's safe to send that way.",
+            )
     return PlexServer(server.name, url, token, connection.local, http, server.clientIdentifier)
   }
 
   companion object {
+    /** Lowest is best. Any https address comes before any plain http one. */
     internal fun rank(c: PlexConnection) =
-        (if (c.relay) 4 else if (c.local) 0 else 2) + (if (c.uri.startsWith("https")) 0 else 1)
+        (if (c.relay) 4 else if (c.local) 0 else 2) + (if (c.uri.startsWith("https://")) 0 else 8)
+
+    /**
+     * The best address that [verify] says is the right server, or null. Anyone on the network can pass that
+     * check (a server tells its id to all who ask), and over plain http the token that follows could be read.
+     * So the https addresses are all tried first, and the plain ones only when none of them is the server.
+     */
+    internal suspend fun reachable(
+        connections: List<PlexConnection>,
+        verify: suspend (HttpUrl) -> Boolean,
+    ): Pair<PlexConnection, HttpUrl>? {
+      val (secure, plain) =
+          candidates(connections)
+              .mapNotNull { c -> c.uri.toHttpUrlOrNull()?.let { c to it } }
+              .partition { (_, url) -> url.isHttps }
+      for (group in listOf(secure, plain)) {
+        val answered = coroutineScope {
+          group.map { found -> async { found.takeIf { verify(it.second) } } }.awaitAll().filterNotNull()
+        }
+        answered.minByOrNull { (candidate, _) -> rank(candidate) }?.let { return it }
+      }
+      return null
+    }
 
     /** Some routers block plex.direct names, so local servers are also tried by plain address. */
     internal fun candidates(connections: List<PlexConnection>): List<PlexConnection> {

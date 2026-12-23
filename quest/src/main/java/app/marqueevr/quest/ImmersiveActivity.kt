@@ -3,6 +3,7 @@ package app.marqueevr.quest
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.util.Log
 import android.os.SystemClock
 import android.view.ViewGroup
 import androidx.annotation.OptIn
@@ -23,6 +24,10 @@ import app.marqueevr.R
 import app.marqueevr.cinema.CinemaLayout
 import app.marqueevr.cinema.CinemaSettings
 import app.marqueevr.cinema.Hand
+import app.marqueevr.cinema.PadAction
+import app.marqueevr.cinema.PullRound
+import app.marqueevr.cinema.SeatPick
+import app.marqueevr.cinema.PadMap
 import app.marqueevr.cinema.Snacks
 import app.marqueevr.cinema.Venue
 import app.marqueevr.party.HandState
@@ -48,14 +53,19 @@ import com.meta.spatial.toolkit.AvatarSystem
 import com.meta.spatial.toolkit.Controller
 import com.meta.spatial.toolkit.ControllerType
 import com.meta.spatial.toolkit.DpPerMeterDisplayOptions
+import com.meta.spatial.toolkit.Microgestures
 import com.meta.spatial.toolkit.PanelRegistration
 import com.meta.spatial.toolkit.PanelStyleOptions
 import com.meta.spatial.toolkit.QuadShapeOptions
 import com.meta.spatial.toolkit.Transform
 import com.meta.spatial.toolkit.UIPanelSettings
+import com.meta.spatial.runtime.MicrogestureBits
+import com.meta.spatial.vr.HandMicrogestureLocomotionSystem
 import com.meta.spatial.vr.LocomotionSystem
 import com.meta.spatial.vr.VRFeature
+import kotlin.math.atan2
 import kotlin.math.exp
+import kotlin.math.ln
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -74,7 +84,8 @@ class ImmersiveActivity : AppSystemActivity() {
   private val together by lazy {
     Together(model, scope, PreferenceStore(applicationContext), model.http.client)
   }
-  private val voice by lazy { VoiceIo(together) }
+  // A microphone that stops by itself shows as off in the menu too.
+  private val voice by lazy { VoiceIo(together) { runOnUiThread { together.setMic(false) } } }
   private val stormAmp by lazy {
     StormAmpLink(
         scope,
@@ -97,8 +108,15 @@ class ImmersiveActivity : AppSystemActivity() {
     super.onCreate(savedInstanceState)
     // The viewer stays in their seat, and the thumbsticks only scroll and resize.
     systemManager.unregisterSystem<LocomotionSystem>()
+    // Thumb swipes on a bare hand are the app's own too (see onThumb), not the SDK's walking.
+    runCatching { systemManager.unregisterSystem<HandMicrogestureLocomotionSystem>() }
     systemManager.registerSystem(
-        RemoteSystem(::onButtons, ::onGrip, ::onStick, ::onAim, ::handGrabs, ::onPointers) { hands = it })
+        RemoteSystem(
+            { model.pads.value }, ::onActions,
+            ::onButtons, ::onGrip, ::onStick, ::onAim, ::onPinch, ::handGrabs, ::onPointers, ::onSpread, ::onPull,
+            ::onThumb, { model.handsLocked.value }, ::onMiddle) {
+              hands = it
+            })
   }
 
   override fun onSceneReady() {
@@ -113,7 +131,7 @@ class ImmersiveActivity : AppSystemActivity() {
         sunColor = Vector3(0f),
         sunDirection = Vector3(0f, 1f, 0f),
     )
-    val stage = CinemaStage(this, player).also { this.stage = it }
+    val stage = CinemaStage(this, player) { model.pads.value }.also { this.stage = it }
     scope.launch {
       // Position changes twice a second, but the scene only cares about the rest.
       combine(model.playing, model.cinema) { playing, cinema ->
@@ -133,7 +151,7 @@ class ImmersiveActivity : AppSystemActivity() {
           .distinctUntilChanged()
           .collect { stage.showStormAmp(it) }
     }
-    // A film starting puts StormAmp away (its music keeps going until it's paused there).
+    // A film starting puts StormAmp away, which closes its page, so its music stops.
     scope.launch { model.playing.map { it != null }.distinctUntilChanged().collect { if (it) stormAmp.hide() } }
     snacks.onThrow = together::threw
     scope.launch {
@@ -143,36 +161,79 @@ class ImmersiveActivity : AppSystemActivity() {
       }
     }
     scope.launch {
-      together.state.collect { room ->
-        val talk = room.mic && together.active
-        if (talk && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-          requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MIC_REQUEST)
-        }
-        voice.set(listening = together.active, talking = talk && micAllowed())
-      }
+      together.state.collect { updateVoice() }
+    }
+    // Signing out of Plex leaves nothing of that person's behind: StormAmp sign-ins, the room, the page's storage.
+    model.onSignOut {
+      stormAmp.disconnectAll()
+      together.leave()
+      android.webkit.WebStorage.getInstance().deleteAllData()
     }
     model.start()
   }
 
   private var wasPlaying = false
 
+  /** False while the app isn't in front (the system menu is open, or the headset is coming off). */
+  private var focused = true
+
+  /** False from the headset coming off until it is back on. */
+  private var worn = true
+
+  /** True once the microphone has been asked for, until it is switched off: one question each time. */
+  private var micAsked = false
+
   private fun micAllowed() =
       checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
+  /**
+   * Voices and the microphone follow the room, and both stop while the headset is off or the app
+   * isn't in front, so nothing is sent from a headset lying on a table.
+   */
+  private fun updateVoice() {
+    val present = focused && worn
+    val talk = together.state.value.mic && together.active
+    if (!talk) {
+      micAsked = false
+    } else if (present && !micAllowed() && !micAsked) {
+      // Asking again while the question is still up is answered at once with nothing, so ask once.
+      micAsked = true
+      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MIC_REQUEST)
+    }
+    voice.set(listening = present && together.active, talking = present && talk && micAllowed())
+  }
+
+  /** The headset went on or off, or the app came to the front or left it. */
+  private fun presenceChanged() {
+    // Before the scene is ready there is no room or page yet; the room's state sets the voices then.
+    if (stage == null) return
+    updateVoice()
+    // StormAmp's music stops with the film, and picks up where the page left it.
+    pauseStormAmpPage(!(focused && worn))
+  }
+
   override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
     super.onRequestPermissionsResult(code, permissions, results)
-    if (code != MIC_REQUEST) return
-    if (micAllowed()) voice.set(listening = together.active, talking = together.state.value.mic && together.active)
-    else together.setMic(false)
+    // No results means the question was interrupted, not answered.
+    if (code != MIC_REQUEST || results.isEmpty()) return
+    if (micAllowed()) updateVoice() else together.setMic(false)
   }
+
+  private var lockShown = false
 
   override fun onSceneTick() {
     super.onSceneTick()
     val stage = stage ?: return
+    // A padlock in the corner for a moment, however the hands were locked or unlocked.
+    val locked = model.handsLocked.value
+    if (locked != lockShown) {
+      lockShown = locked
+      stage.showPadlock(locked)
+    }
     stage.tick()
     throwSnacks(stage)
     val playing = model.playing.value
-    val idle = SystemClock.uptimeMillis() - lastActivity > HIDE_AFTER_MS
+    val idle = model.barHide.value.due(SystemClock.uptimeMillis() - lastActivity)
     val invited = together.state.value.invite != null
     if (stage.controlsVisible && idle && !invited && playing?.playing == true && playing.error == null) {
       showControls(false)
@@ -190,8 +251,11 @@ class ImmersiveActivity : AppSystemActivity() {
    * Whether a bare hand at [at] that pinches now takes hold of a snack, rather than pointing: it
    * is in reach of one, or already holding on.
    */
-  private fun handGrabs(id: Int, at: V3): Boolean =
-      snacks.tray != null && (snacks.gripping(id) || snacks.canGrab(at, bare = true))
+  private fun handGrabs(id: Int, at: V3, aiming: Boolean): Boolean =
+      snacks.tray != null &&
+          // With a seat lit up, the pinch of the hand that points at it is for that seat, however
+          // near the snacks that hand is.
+          (snacks.gripping(id) || (!(aiming && seats.marked != null) && snacks.canGrab(at, bare = true)))
 
   /** Moves the snacks on by a frame, with the controllers' grip buttons, or pinches, as hands. */
   private fun throwSnacks(stage: CinemaStage) {
@@ -210,6 +274,7 @@ class ImmersiveActivity : AppSystemActivity() {
     snacks.tray = if (on) Snacks.tray(cinema) else null
     snacks.collider = stage.collider
     snacks.screen = stage.screenPlacement
+    snacks.look = scene.getViewerPose().forward().let { V3(it.x, it.y, it.z) }
     val thrown = together.takeThrown()
     if (on) snacks.launch(thrown)
     if (on) snacks.step(hands, seconds)
@@ -238,24 +303,35 @@ class ImmersiveActivity : AppSystemActivity() {
 
   // ---- Input ----
 
+  /** Buttons set to something the usual ones don't do, as [PadAction.bit]s. */
+  private fun onActions(pressed: Int) {
+    if (pressed and PadAction.Recentre.bit != 0) stage?.recenter()
+    if (model.playing.value == null) return
+    if (pressed and PadAction.PlayPause.bit != 0) model.togglePlaying()
+    if (pressed and PadAction.SkipBack.bit != 0) model.seekBy(-10_000)
+    if (pressed and PadAction.SkipAhead.bit != 0) model.seekBy(30_000)
+  }
+
   /** [pressed] are buttons that went down this frame. [held] are all buttons down now. */
   private fun onButtons(pressed: Int, held: Int, bare: Boolean) {
     val stage = stage ?: return
+    if (bare && held != 0) handBeamUntil = SystemClock.uptimeMillis() + HAND_BEAM_MS
     // B or Y puts the jump line away first, if it shows; the next press goes on to the rest.
-    if (pressed and BACK != 0 && hideAim()) return
+    // (Not for bare hands, whose B or Y is a middle-finger pinch: see onMiddle.)
+    if (!bare && pressed and BACK != 0 && hideAim()) return
     if (model.playing.value == null) {
-      if (pressed and BACK != 0) {
+      if (!bare && pressed and BACK != 0) {
         if (stormAmp.state.value.showing != null) stormAmp.hide() else model.back()
       }
       return
     }
     if (held != 0) lastActivity = SystemClock.uptimeMillis()
     when {
-      // A or X brings the player bar up; B or Y puts it away. The trigger leaves it be, except
-      // with bare hands, which have no buttons: a pinch at nothing brings it up.
+      // A or X brings the player bar up; B or Y puts it away. The trigger leaves it be.
       pressed and SHOW != 0 -> if (!stage.controlsVisible) showControls()
+      // A bare hand's B or Y is its middle-finger pinch, which counts once let go: see onMiddle.
+      bare && pressed and HIDE != 0 -> Unit
       pressed and HIDE != 0 -> if (stage.controlsVisible) showControls(false)
-      bare && pressed and PINCH != 0 && !stage.controlsVisible -> showControls()
     }
   }
 
@@ -293,6 +369,7 @@ class ImmersiveActivity : AppSystemActivity() {
         return
       }
     }
+    lastGripAt = SystemClock.uptimeMillis()
     val grip =
         grip?.takeIf { it.hand == hand }
             ?: (grip?.settings ?: model.cinema.value)
@@ -312,6 +389,143 @@ class ImmersiveActivity : AppSystemActivity() {
     stage.update(model.playing.value, grip.settings)
   }
 
+  /** The screen's size while two pinching hands stretch it, until they let go. */
+  private var spreading: CinemaSettings? = null
+
+  /**
+   * Two bare hands that both pinch resize the screen: apart for bigger, together for smaller.
+   * [amount] is how much they moved since the last frame, or null once either lets go.
+   */
+  private fun onSpread(amount: Float?) {
+    val stage = stage ?: return
+    if (amount == null || !stage.screenMoves) {
+      spreading?.let { model.setCinema(it) }
+      spreading = null
+      return
+    }
+    val next = CinemaLayout.resized(spreading ?: model.cinema.value, amount)
+    spreading = next
+    lastActivity = SystemClock.uptimeMillis()
+    stage.update(model.playing.value, next)
+  }
+
+  private var barToggledAt = 0L
+
+  /** One pinch can be seen as a thumb tap as well, or twice, which would undo itself. */
+  private fun toggleBarByHand() {
+    val stage = stage ?: return
+    val now = SystemClock.uptimeMillis()
+    if (now - barToggledAt < 400) return
+    barToggledAt = now
+    showControls(!stage.controlsVisible)
+  }
+
+  /** When a hand last held the screen's bar: a middle-finger pinch that did is no tap. */
+  private var lastGripAt = 0L
+
+  /**
+   * A bare hand's middle-finger pinch, which arrives as B or Y (the headset can take a ring-finger
+   * pinch for one). A short one brings the player bar up or puts it away, or goes back in the
+   * menus. [held] for a second, it locks the hands, so that no gesture does
+   * anything until it is held again; pressing what is on a menu, and picking up and throwing
+   * snacks, still work meanwhile.
+   */
+  private fun onMiddle(held: Boolean) {
+    val now = SystemClock.uptimeMillis()
+    if (now - lastGripAt < 300) return
+    val playing = model.playing.value != null
+    if (held) {
+      val lock = !model.handsLocked.value
+      Log.i(INPUT_LOG, if (lock) "hands locked" else "hands unlocked")
+      model.setHandsLocked(lock)
+      // The bar going away, or coming up, shows that it took.
+      if (lock) {
+        handBeamUntil = 0
+        hideAim()
+        if (playing) showControls(false)
+      } else {
+        handBeamUntil = now + HAND_BEAM_MS
+        if (playing) showControls()
+      }
+    } else if (!model.handsLocked.value) {
+      Log.i(INPUT_LOG, "middle finger tap")
+      handBeamUntil = now + HAND_BEAM_MS
+      when {
+        playing -> toggleBarByHand()
+        stormAmp.state.value.showing != null -> stormAmp.hide()
+        else -> model.back()
+      }
+    }
+  }
+
+  private var pullHand: Entity? = null
+  private var pull: PullRound? = null
+  /** How far this pull has turned the view so far, in degrees to the right. */
+  private var pullTurned = 0f
+  private var pullWait = 0L
+
+  /**
+   * A bare [hand] that pinches: pulled sideways it turns the view, unless the pinch began on a menu.
+   * True when the view turned.
+   */
+  private fun onPull(hand: Entity?): Boolean {
+    val stage = stage
+    val pose = hand?.tryGetComponent<Transform>()?.transform
+    if (stage == null || pose == null) {
+      pullHand = null
+      pull = null
+      return false
+    }
+    val head = scene.getViewerPose().t
+    val bearing = atan2(pose.t.x - head.x, pose.t.z - head.z)
+    if (hand != pullHand) {
+      pullHand = hand
+      pullTurned = 0f
+      val hit = scene.lineSegmentIntersect(pose.t, pose.t + pose.forward() * BEAM_REACH)?.entity
+      val onMenu = stage.isPanel(hit) && !(stage.isBar(hit) && stage.onBar(pose.t, pose.forward()) == false)
+      pull = if (onMenu) null else PullRound(bearing)
+      return false
+    }
+    val now = SystemClock.uptimeMillis()
+    // Hands are in the turned view only a frame or two after it turns.
+    if (now < pullWait) return false
+    val way = pull?.moved(bearing - Math.toRadians(pullTurned.toDouble()).toFloat()) ?: 0
+    if (way == 0) return false
+    stage.nudge(way * CinemaLayout.NUDGE)
+    pullTurned += way * CinemaLayout.NUDGE
+    pullWait = now + 100
+    lastActivity = now
+    return true
+  }
+
+  /**
+   * Thumb gestures of a bare hand, the thumb sliding along the side of the index finger like a
+   * small joystick: forward and back resize a screen that floats a step, or raise and lower the
+   * viewer in the modelled places; left and right turn the view; and a tap brings the player bar
+   * up or puts it away. [swiped] holds [MicrogestureBits].
+   */
+  private fun onThumb(swiped: Int) {
+    val stage = stage ?: return
+    Log.i(INPUT_LOG, "thumb gesture ${Integer.toHexString(swiped)}")
+    if (model.handsLocked.value) return
+    lastActivity = SystemClock.uptimeMillis()
+    handBeamUntil = lastActivity + HAND_BEAM_MS
+    val forward = MicrogestureBits.LeftMicrogestureSwipeForward or MicrogestureBits.RightMicrogestureSwipeForward
+    val back = MicrogestureBits.LeftMicrogestureSwipeBack or MicrogestureBits.RightMicrogestureSwipeBack
+    val left = MicrogestureBits.LeftMicrogestureSwipeLeft or MicrogestureBits.RightMicrogestureSwipeLeft
+    val right = MicrogestureBits.LeftMicrogestureSwipeRight or MicrogestureBits.RightMicrogestureSwipeRight
+    val tap = MicrogestureBits.LeftMicrogestureTapThumb or MicrogestureBits.RightMicrogestureTapThumb
+    val grow = (if (swiped and forward != 0) 1 else 0) - (if (swiped and back != 0) 1 else 0)
+    if (grow != 0 && !stage.screenMoves) {
+      stage.nudgeUp(grow)
+    } else if (grow != 0 && spreading == null && grip == null) {
+      model.setCinema(CinemaLayout.resized(model.cinema.value, grow * THUMB_RESIZE))
+    }
+    val across = (if (swiped and right != 0) 1 else 0) - (if (swiped and left != 0) 1 else 0)
+    if (across != 0) stage.nudge(across * CinemaLayout.NUDGE)
+    if (swiped and tap != 0 && model.playing.value != null) toggleBarByHand()
+  }
+
   private fun growth(buttons: Int, seconds: Float): Float {
     var growth = 0f
     if (buttons and STICK_UP != 0) growth += seconds * 0.8f
@@ -322,8 +536,6 @@ class ImmersiveActivity : AppSystemActivity() {
   /** A hand whose grip began off the bar, so it doesn't take hold of the screen until let go. */
   private var refused: Entity? = null
 
-  private var lastPointed = 0L
-  private var sheetOpen = false
   private var nudging = 0
   private var nextNudge = 0L
   private var nudgingUp = 0
@@ -369,18 +581,39 @@ class ImmersiveActivity : AppSystemActivity() {
     }
   }
 
-  /** Draws a beam from each controller to what it points at. Bare hands have the system's own. */
+  /** Until when bare hands show a pointer line: a while after a pinch or a thumb gesture. */
+  private var handBeamUntil = 0L
+
+  /**
+   * Draws a beam from each controller to what it points at. Bare hands get one too for a while
+   * after they did something, except on a panel, where the system draws its own.
+   */
   private fun onPointers(active: List<Entity>) {
     val stage = stage ?: return
+    val now = SystemClock.uptimeMillis()
+    val handBeams = now < handBeamUntil || seats.showing(now)
     var panel = false
+    val overBar = ArrayList<Boolean?>()
+    var pressing = false
     val pointers =
         active.mapNotNull { entity ->
-          if (entity.getComponent<Controller>().type == ControllerType.HAND) return@mapNotNull null
+          val controller = entity.getComponent<Controller>()
           val pose = entity.tryGetComponent<Transform>()?.transform ?: return@mapNotNull null
-          val hit = scene.lineSegmentIntersect(pose.t, pose.t + pose.forward() * BEAM_REACH)
-          if (stage.isPanel(hit?.entity)) panel = true
+          val onBar = stage.onBar(pose.t, pose.forward())
+          overBar += onBar
+          pressing = pressing || controller.buttonState and ButtonBits.AllButtonClickMask != 0
+          val bare = controller.type == ControllerType.HAND
+          if (bare && !handBeams) return@mapNotNull null
+          val hit =
+              scene.lineSegmentIntersect(pose.t, pose.t + pose.forward() * BEAM_REACH)
+                  ?.takeUnless { onBar == false && stage.isBar(it.entity) }
+          if (bare) {
+            if (stage.isPanel(hit?.entity)) return@mapNotNull null
+          } else if (stage.isPanel(hit?.entity)) panel = true
           Triple(pose.t, pose.q, hit?.distance ?: BEAM_MISS)
         }
+    // Not while a button is down: a slider being dragged keeps its hold wherever the hand goes.
+    if (!pressing) stage.passPointers(overBar)
     onPanel = panel
     stage.showBeams(pointers)
   }
@@ -390,32 +623,23 @@ class ImmersiveActivity : AppSystemActivity() {
    * its trigger is [pulled]. Returns true for a jump.
    */
   /** Until when seats can be aimed at: a few seconds after a trigger pull or a new seat marked. */
-  private var aimUntil = 0L
-  private var lastMarked: Int? = null
+  private val seats = SeatPick()
 
   /** Puts the jump line and halo away until the next trigger pull. True if they showed. */
   private fun hideAim(): Boolean {
-    val showed = lastMarked != null && SystemClock.uptimeMillis() < aimUntil
-    aimUntil = 0L
-    lastMarked = null
+    val showed = seats.hide(SystemClock.uptimeMillis())
     stage?.pointAt(null)
     return showed
   }
+
+  /** A bare hand began to pinch. [same]: it is the hand that was pointing already. */
+  private fun onPinch(same: Boolean) = seats.press(SystemClock.uptimeMillis(), same)
 
   private fun onAim(hand: Entity?, pulled: Boolean): Boolean {
     val stage = stage ?: return false
     val now = SystemClock.uptimeMillis()
     val aimPose = hand?.tryGetComponent<Transform>()?.transform
     stage.showHandle(if (grip != null) 2 else aimPose?.let { stage.handleAim(it.t, it.forward()) } ?: 0)
-    // The jump line and halo rest after a few seconds; a trigger pull brings them back, and a
-    // pull with a seat marked then jumps there.
-    if (now >= aimUntil) {
-      if (pulled) aimUntil = now + AIM_MS
-      lastMarked = null
-      stage.pointAt(null)
-      return false
-    }
-    if (pulled) aimUntil = now + AIM_MS
     // Seats can be picked with the player bar closed too: the halo shows only on a seat aimed at.
     val pose = hand?.tryGetComponent<Transform>()?.transform
     var chair: Int? = null
@@ -428,16 +652,18 @@ class ImmersiveActivity : AppSystemActivity() {
         val away =
             CinemaLayout.chairDistance(
                 model.cinema.value, found, V3(pose.t.x, pose.t.y, pose.t.z), V3(way.x, way.y, way.z))
-        val panel = scene.lineSegmentIntersect(pose.t, pose.t + way * 60f)
+        val panel =
+            scene.lineSegmentIntersect(pose.t, pose.t + way * 60f)
+                // (Not the see-through part above the player bar.)
+                ?.takeUnless { stage.isBar(it.entity) && stage.onBar(pose.t, way) == false }
         away != null && (panel == null || panel.distance > away)
       }
     }
-    if (chair != null && chair != lastMarked) aimUntil = now + AIM_MS
-    lastMarked = chair
-    stage.pointAt(chair, pose?.t, pose?.forward())
-    if (chair == null || !pulled) return false
+    val picked = seats.aim(chair, pulled, now)
+    stage.pointAt(seats.marked, pose?.t, pose?.forward())
+    if (picked == null) return false
     lastActivity = SystemClock.uptimeMillis()
-    model.setCinema(CinemaLayout.jumped(model.cinema.value, chair))
+    model.setCinema(CinemaLayout.jumped(model.cinema.value, picked))
     return true
   }
 
@@ -469,12 +695,24 @@ class ImmersiveActivity : AppSystemActivity() {
       }
       else -> Unit
     }
+    focused = state == SessionState.FOCUSED
+    // The app only comes to the front on someone's head, whether or not the headset said it was put on.
+    if (focused) worn = true
+    presenceChanged()
+  }
+
+  override fun onHMDMounted() {
+    super.onHMDMounted()
+    worn = true
+    presenceChanged()
   }
 
   override fun onHMDUnmounted() {
     super.onHMDUnmounted()
     resumeOnFocus = false
     model.setPlaying(false)
+    worn = false
+    presenceChanged()
   }
 
   override fun onRecenter(isUserInitiated: Boolean) {
@@ -499,24 +737,41 @@ class ImmersiveActivity : AppSystemActivity() {
 
   override fun registerPanels(): List<PanelRegistration> =
       listOf(
-          panel(R.id.browse_panel, 1.95f, 1.22f, 656f) { BrowsePanel(model, together = together, keyboard = true, stormAmp = stormAmp) },
+          panel(R.id.browse_panel, 1.95f, 1.22f, 656f) {
+            Box(Modifier.logPresses("menu")) { BrowsePanel(model, together = together, keyboard = true, stormAmp = stormAmp) }
+          },
           // 16:10, the page and the strip along its bottom; scaled to the screen's size (CinemaStage).
           panel(R.id.stormamp_panel, CinemaStage.STORMAMP_WIDTH, 1.0f, 800f) { StormAmpScreen(stormAmp) },
-          panel(R.id.controls_panel, 0.8f, 0.495f, 1320f) {
+          panel(R.id.controls_panel, CinemaStage.BAR_WIDTH, CinemaStage.BAR_HEIGHT, 1320f) {
             val activity =
                 Modifier.pointerInput(Unit) {
                   awaitPointerEventScope {
                     while (true) {
                       val event = awaitPointerEvent(PointerEventPass.Initial)
+                      if (event.type == PointerEventType.Press || event.type == PointerEventType.Release) {
+                        Log.i(INPUT_LOG, "player bar ${event.type}")
+                      }
                       lastActivity = SystemClock.uptimeMillis()
-                      lastPointed = if (event.type == PointerEventType.Exit) 0 else lastActivity
                     }
                   }
                 }
-            Box(activity) { ControlsPanel(model, onSheet = { sheetOpen = it }, together = together) { showControls(false) } }
+            Box(activity) { ControlsPanel(model, together = together, onFilled = { stage?.barFilled = it }) { showControls(false) } }
           },
           panel(R.id.subtitle_panel, 3.2f, 1.8f, 400f) { Subtitles() },
       )
+
+  /** Logs presses on a panel, to see whether a pinch or trigger reaches it. */
+  private fun Modifier.logPresses(name: String) =
+      pointerInput(Unit) {
+        awaitPointerEventScope {
+          while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            if (event.type == PointerEventType.Press || event.type == PointerEventType.Release) {
+              Log.i(INPUT_LOG, "$name ${event.type}")
+            }
+          }
+        }
+      }
 
   private fun panel(
       id: Int,
@@ -562,12 +817,12 @@ class ImmersiveActivity : AppSystemActivity() {
   }
 
   companion object {
-    private const val HIDE_AFTER_MS = 6_000L
-    private const val AIM_MS = 4_000L
+    /** How much one thumb swipe grows or shrinks the screen: about an eighth. */
+    private const val THUMB_RESIZE = 0.12f
+    private const val HAND_BEAM_MS = 8_000L
     private const val MIC_REQUEST = 7
     private val SHOW = ButtonBits.ButtonA or ButtonBits.ButtonX
     private val HIDE = ButtonBits.ButtonB or ButtonBits.ButtonY
-    private val PINCH = ButtonBits.ButtonTriggerL or ButtonBits.ButtonTriggerR
     private val BACK = ButtonBits.ButtonB or ButtonBits.ButtonY
     private val STICK_UP = ButtonBits.ButtonThumbLU or ButtonBits.ButtonThumbRU
     private val STICK_DOWN = ButtonBits.ButtonThumbLD or ButtonBits.ButtonThumbRD
@@ -582,26 +837,45 @@ class ImmersiveActivity : AppSystemActivity() {
 
 /** Turns the controllers into a remote control. */
 private class RemoteSystem(
+    private val pads: () -> PadMap,
+    private val onActions: (pressed: Int) -> Unit,
     private val onButtons: (pressed: Int, held: Int, bare: Boolean) -> Unit,
     private val onGrip: (hand: Entity?, buttons: Int) -> Unit,
     private val onStick: (buttons: Int) -> Unit,
     private val onAim: (hand: Entity?, pulled: Boolean) -> Boolean,
-    private val grabs: (id: Int, at: V3) -> Boolean,
+    private val onPinch: (same: Boolean) -> Unit,
+    private val grabs: (id: Int, at: V3, aiming: Boolean) -> Boolean,
     private val onPointers: (List<Entity>) -> Unit,
+    private val onSpread: (amount: Float?) -> Unit,
+    private val onPull: (hand: Entity?) -> Boolean,
+    private val onThumb: (swiped: Int) -> Unit,
+    private val locked: () -> Boolean,
+    private val onMiddle: (held: Boolean) -> Unit,
     private val onHands: (List<Hand>) -> Unit,
 ) : SystemBase() {
+  /** How far apart two pinching bare hands were last frame, while they stretch the screen. */
+  private var spread: Float? = null
+  /** Bare hands that are pinching, each with its trigger bit, or 0 once the pinch is spoken for. */
+  private val pinches = HashMap<Entity, Int>()
+  /** Bare hands whose middle finger pinches, each with when it began, or 0 once it counted as held. */
+  private val middles = HashMap<Entity, Long>()
+  /** The bare hand whose pinch turns the view, once it has. */
+  private var pulling: Entity? = null
   private var gripping: Entity? = null
   /** The controller that last pressed a button, which picks chairs. */
   private var aiming: Entity? = null
 
   override fun execute() {
     var pressed = 0
+    var actions = 0
     var held = 0
     var sticks = 0
     val grips = HashMap<Entity, Int>()
     val active = ArrayList<Entity>()
     var pulled = false
     val hands = ArrayList<Hand>()
+    val pinching = ArrayList<V3>()
+    var pincher: Entity? = null
     for (entity in Query.where { has(Controller.id) }.eval().filter { it.isLocal() }) {
       val controller = entity.getComponent<Controller>()
       if (!controller.isActive) continue
@@ -609,18 +883,57 @@ private class RemoteSystem(
       var buttons = controller.buttonState
       var down = controller.changedButtons and buttons
       val at = entity.tryGetComponent<Transform>()?.transform?.t?.let { V3(it.x, it.y, it.z) }
+      if (controller.changedButtons != 0) {
+        Log.i(INPUT_LOG, "${controller.type} buttons=${Integer.toHexString(buttons)} changed=${Integer.toHexString(controller.changedButtons)}")
+      }
       if (controller.type == ControllerType.HAND) {
+        // The headset reports a finger-and-thumb pinch as A (right hand) or X (left), never as a
+        // trigger. Here it stands for the trigger: it aims at seats, jumps and picks up snacks.
+        // (A middle-finger pinch arrives as B or Y, a fist as the grip.)
+        buttons = pinchAsTrigger(buttons)
+        down = pinchAsTrigger(down)
         // A bare hand has no grip button: a pinch, or a fist, near a snack picks it up instead
         // of pointing, and opening the hand throws it.
         val closed = buttons and (TRIGGER or GRIP) != 0
-        val grabbing = closed && at != null && grabs(entity.id.toInt(), at)
-        if (at != null) hands += Hand(entity.id.toInt(), at, grabbing, bare = true)
+        val grabbing = closed && at != null && grabs(entity.id.toInt(), at, aiming == entity)
+        if (at != null) hands += Hand(entity.id.toInt(), at, grabbing, bare = true, tracked = true)
         if (grabbing) {
+          if (down != 0) Log.i(INPUT_LOG, "pinch taken by a snack")
           buttons = buttons and (TRIGGER or GRIP).inv()
           down = down and (TRIGGER or GRIP).inv()
+          pinches[entity] = 0
+          middles.remove(entity)
         }
-      } else if (at != null) {
-        hands += Hand(entity.id.toInt(), at, buttons and GRIP != 0)
+        if (locked()) {
+          // Locked hands still pick up and throw snacks. Beyond that they only unlock, by the
+          // middle finger held.
+          pinches.remove(entity)
+          middle(entity, buttons and MIDDLE != 0, taps = false)
+          continue
+        }
+        if (!grabbing && at != null && buttons and TRIGGER != 0) {
+          pinching += at
+          pincher = entity
+        }
+        middle(entity, buttons and MIDDLE != 0, taps = true)
+        // A pinch counts as a trigger pull only once it is let go, and only if the other hand
+        // didn't pinch too meanwhile: the first pinch of a two-hand stretch must not also bring
+        // up the player bar or the jump line.
+        if (down and TRIGGER != 0) {
+          pinches[entity] = down and TRIGGER
+          // It points from now on, so what lights up is what letting go will pick.
+          onPinch(aiming == entity)
+          aiming = entity
+        }
+        down = down and TRIGGER.inv()
+        // With the middle finger pinching too, the index finger only came along.
+        if (buttons and (GRIP or MIDDLE) != 0 && entity in pinches) pinches[entity] = 0
+        if (buttons and TRIGGER == 0) pinches.remove(entity)?.let { down = down or it }
+      } else {
+        actions = actions or PadButtons.actions(pads(), down)
+        buttons = PadButtons.usual(pads(), buttons)
+        down = PadButtons.usual(pads(), down)
+        if (at != null) hands += Hand(entity.id.toInt(), at, buttons and GRIP != 0)
       }
       if (down != 0) aiming = entity
       if (down and TRIGGER != 0) pulled = true
@@ -629,6 +942,9 @@ private class RemoteSystem(
       held = held or (buttons and ButtonBits.AllButtonClickMask)
       if (buttons and GRIP != 0) grips[entity] = buttons
     }
+    // A hand that went out of sight mid-pinch pulls nothing when it comes back.
+    pinches.keys.retainAll(active.toSet())
+    middles.keys.retainAll(active.toSet())
     // The first hand keeps the screen until it lets go.
     val hand = gripping?.takeIf { it in grips } ?: grips.keys.firstOrNull()
     if (hand != null || gripping != null) onGrip(hand, grips[hand] ?: 0)
@@ -637,15 +953,75 @@ private class RemoteSystem(
     if (hand == null) onStick(sticks)
     onHands(hands)
     onPointers(active)
+    // Both bare hands pinching stretch the screen between them, and do nothing else meanwhile.
+    if (pinching.size == 2) {
+      val apart = (pinching[0] - pinching[1]).length().coerceAtLeast(0.03f)
+      spread?.let { onSpread(ln(apart / it)) }
+      spread = apart
+      pinches.keys.forEach { pinches[it] = 0 }
+      pulled = false
+      pressed = pressed and TRIGGER.inv()
+    } else if (spread != null) {
+      spread = null
+      onSpread(null)
+    }
+    // One bare hand that pinches at nothing and pulls sideways turns the view, and is no click then.
+    val puller = pincher?.takeIf { pinching.size == 1 && gripping == null && (it == pulling || pinches[it] != 0) }
+    if (onPull(puller)) {
+      if (pulling != puller) Log.i(INPUT_LOG, "pinch turns the view")
+      pulling = puller
+      puller?.let { pinches[it] = 0 }
+    } else if (puller == null) pulling = null
+    var swiped = 0
+    for (entity in Query.where { has(Microgestures.id) }.eval()) {
+      val thumb = entity.getComponent<Microgestures>()
+      swiped = swiped or (thumb.changedMicrogestures and thumb.microgestureState)
+    }
+    if (swiped != 0) onThumb(swiped)
     if (aiming !in active) aiming = active.lastOrNull()
     // A trigger that sits the viewer somewhere else does nothing more.
-    if (onAim(aiming, pulled)) pressed = pressed and TRIGGER.inv()
+    if (onAim(aiming, pulled)) {
+      Log.i(INPUT_LOG, "trigger or pinch jumped to a seat")
+      pressed = pressed and TRIGGER.inv()
+    }
     val bare = active.any { it.getComponent<Controller>().type == ControllerType.HAND }
     if (pressed != 0 || held != 0) onButtons(pressed, held, bare)
+    if (actions != 0) onActions(actions)
+  }
+
+  /** Follows a bare hand's middle-finger pinch: a short one [taps], one held for a second locks. */
+  private fun middle(hand: Entity, pinched: Boolean, taps: Boolean) {
+    val now = SystemClock.uptimeMillis()
+    val began = middles[hand]
+    if (pinched) {
+      if (began == null) {
+        middles[hand] = now
+      } else if (began != 0L && now - began >= MIDDLE_HOLD_MS) {
+        middles[hand] = 0
+        onMiddle(true)
+      }
+    } else if (began != null) {
+      middles.remove(hand)
+      if (taps && began != 0L && now - began < MIDDLE_TAP_MS) onMiddle(false)
+    }
   }
 
   companion object {
+    private const val MIDDLE_TAP_MS = 700L
+    private const val MIDDLE_HOLD_MS = 1_000L
+    private val MIDDLE = ButtonBits.ButtonB or ButtonBits.ButtonY
     private val GRIP = ButtonBits.ButtonSqueezeL or ButtonBits.ButtonSqueezeR
     private val TRIGGER = ButtonBits.ButtonTriggerL or ButtonBits.ButtonTriggerR
+
+    /** A bare hand's [buttons] with its pinch (A or X) turned into that hand's trigger. */
+    private fun pinchAsTrigger(buttons: Int): Int {
+      var out = buttons and (ButtonBits.ButtonA or ButtonBits.ButtonX).inv()
+      if (buttons and ButtonBits.ButtonA != 0) out = out or ButtonBits.ButtonTriggerR
+      if (buttons and ButtonBits.ButtonX != 0) out = out or ButtonBits.ButtonTriggerL
+      return out
+    }
   }
 }
+
+/** Presses, pinches and what took them, in logcat. */
+private const val INPUT_LOG = "MarqueeInput"

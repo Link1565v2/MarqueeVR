@@ -1,8 +1,11 @@
 package app.marqueevr.desktop
 
+import app.marqueevr.scene.*
+
 import app.marqueevr.cinema.V3
 import app.marqueevr.cinema.CinemaLayout
 import app.marqueevr.cinema.Environment
+import app.marqueevr.cinema.PlainView
 import app.marqueevr.party.Head
 import app.marqueevr.party.RoomMode
 import app.marqueevr.party.Together
@@ -14,6 +17,7 @@ import java.awt.image.BufferedImage
 import java.io.File
 import javax.imageio.ImageIO
 import javax.swing.JOptionPane
+import kotlin.math.atan
 import kotlin.math.tan
 import kotlin.system.exitProcess
 import org.joml.Matrix4f
@@ -21,6 +25,7 @@ import org.joml.Vector3f
 import org.lwjgl.glfw.GLFW.*
 import org.lwjgl.glfw.GLFWErrorCallback
 import org.lwjgl.opengl.GL
+import app.marqueevr.scene.gl.GL as SceneGl
 import org.lwjgl.opengl.GL43C.*
 import org.lwjgl.system.MemoryUtil
 
@@ -30,8 +35,22 @@ class Options(args: Array<String>) {
   private val values =
       args.toList().chunked(2).filter { it.size == 2 }.associate { (name, value) -> name to value }
 
-  /** A different account address, for tools/fake_plex.py. */
-  val account = values["--account"]
+  /**
+   * A different account address, for tools/fake_plex.py. The Plex sign-in is sent there, so only
+   * an address on this PC is taken, unless the app is run for development (-Dmarquee.dev=true).
+   */
+  val account by lazy {
+    values["--account"]?.let { address ->
+      if (System.getProperty("marquee.dev") == "true" || isThisPc(address)) address
+      else null.also { System.err.println("--account is ignored: only an address on this PC (127.0.0.1, localhost or [::1]) is allowed.") }
+    }
+  }
+
+  private fun isThisPc(address: String): Boolean {
+    val uri = runCatching { java.net.URI(address) }.getOrNull() ?: return false
+    val host = uri.host?.lowercase() ?: return false
+    return uri.rawUserInfo == null && host in setOf("127.0.0.1", "localhost", "[::1]")
+  }
   val data = File(values["--data"] ?: "${System.getenv("APPDATA")}/MarqueeVR")
 
   /** Steps for an automatic test. See [Script]. */
@@ -75,7 +94,7 @@ fun main(args: Array<String>) {
   } catch (e: Throwable) {
     e.printStackTrace()
     JOptionPane.showMessageDialog(
-        null, e.message ?: e.toString(), "Marquee VR stopped", JOptionPane.ERROR_MESSAGE)
+        null, e.message ?: e.toString(), "StormLight stopped", JOptionPane.ERROR_MESSAGE)
     exitProcess(1)
   }
 }
@@ -110,6 +129,28 @@ class MainWindow(private val options: Options) {
 
   /** The window's place and size before going full screen, or null when it isn't. */
   private var windowed: IntArray? = null
+
+  /** The "just the film" switch as last seen, and whether switching it on made the window full screen. */
+  private var plainWanted: Boolean? = null
+  private var plainFilledScreen = false
+
+  /** Switching to just the film fills the monitor as well; switching back undoes only that. */
+  private fun followPlainSwitch() {
+    val wanted = app.model.plainFilm.value
+    val before = plainWanted
+    plainWanted = wanted
+    if (before == null || before == wanted) return
+    if (wanted && windowed == null) {
+      toggleFullScreen()
+      plainFilledScreen = true
+    } else if (!wanted) {
+      if (plainFilledScreen && windowed != null) toggleFullScreen()
+      plainFilledScreen = false
+    }
+  }
+
+  private fun board(panel: PlainView.Panel) =
+      Board(Vector3f(panel.centre.x, panel.centre.y, panel.centre.z), panel.width, panel.height)
   private var handCursor = 0L
   private var cursorIsHand = false
 
@@ -156,8 +197,10 @@ class MainWindow(private val options: Options) {
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE)
     window = glfwCreateWindow(1280, 720, TITLE, 0, 0)
     check(window != 0L) { "This PC's graphics driver doesn't support OpenGL 4.5." }
+    Brand.setWindowIcon(window)
     glfwMakeContextCurrent(window)
     GL.createCapabilities()
+    SceneGl.api = LwjglGl
     app = App(options)
     stage = Stage(app.player)
     handCursor = glfwCreateStandardCursor(GLFW_HAND_CURSOR)
@@ -258,21 +301,28 @@ class MainWindow(private val options: Options) {
       headset = vr
       steamVrSeen = true
       app.sound.headset = true
+      app.headsetOn.value = true
+      app.plainBar = null
       app.hints = null
       glfwSwapInterval(0) // The headset sets the pace.
       glfwSetWindowTitle(window, "$TITLE - ${vr.name}")
       println("Headset: ${vr.name}, passthrough: ${vr.passthrough}")
       app.setPassthrough(vr.passthrough)
-    } catch (e: HeadsetException) {
-      disconnect(e.message.orEmpty())
+    } catch (e: Throwable) {
+      // Anything at all, not only what the headset code expects (a broken VR install can fail in
+      // other ways): the app carries on in its window, with whatever was half made put away.
+      if (e !is HeadsetException) e.printStackTrace()
+      disconnect(e.message ?: e.toString())
     }
   }
 
   private fun disconnect(reason: String) {
     println("No headset: $reason")
-    headset?.close()
+    runCatching { headset?.close() }
     headset = null
     app.sound.headset = false
+    app.headsetOn.value = false
+    app.headsetGone()
     // Not straight back in: SteamVR may still be closing.
     nextAutoConnect = System.nanoTime() + AUTO_CONNECT_GAP_NS
     stage.controllers = emptyList()
@@ -284,7 +334,11 @@ class MainWindow(private val options: Options) {
   private fun vrFrame(vr: Headset, seconds: Float) {
     vr.pollEvents()
     app.updateFocus(vr.state)
-    if (vr.lost) return disconnect("The VR software closed.")
+    if (vr.lost) {
+      // Started as a game, Exit VR ends the game: Steam and Virtual Desktop go by the app closing.
+      if (vr.exiting && options.play) return glfwSetWindowShouldClose(window, true)
+      return disconnect("The VR software closed.")
+    }
     if (!vr.running) {
       Thread.sleep(20)
       return
@@ -331,20 +385,35 @@ class MainWindow(private val options: Options) {
     keyLook(seconds)
     if (mouseDown() || glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) hideHints()
     stage.passthrough = false
-    stage.update(app.model.playing.value, app.model.cinema.value, seconds)
-    app.hints = if (hintsShown) hintsBoard() else null
+    // Just the film: the same scene, as a flat screen in the void with the camera fitted to it.
+    followPlainSwitch()
+    val playing = app.model.playing.value
+    val cinema = app.model.cinema.value
+    val plainOn = PlainView.shows(app.model.plainFilm.value, playing)
+    stage.update(playing, if (plainOn) PlainView.settings(cinema) else cinema, seconds)
+    val plain =
+        if (plainOn) stage.placement?.let { PlainView.of(it, stage.eye.z, width.toFloat() / height) } else null
+    app.plainBar = plain?.bottomPanel(BAR_SHAPE)?.let(::board)
+    app.hints =
+        if (!hintsShown) null else plain?.middlePanel(0.62f, 0.553f)?.let(::board) ?: hintsBoard()
     app.updateBoards(stage)
-    val ray = mouseRay(width, height)
+    val ray =
+        if (plain != null) {
+          val (x, y) = scriptMouse ?: (mouseX.toFloat() to mouseY.toFloat())
+          val way = plain.direction(x / width, y / height)
+          Ray(Vector3f(plain.eye.x, plain.eye.y, plain.eye.z), Vector3f(way.x, way.y, way.z))
+        } else mouseRay(width, height)
     val dragging =
         scriptDrag || glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS
     val moving = app.moveScreen(ray.direction.takeIf { dragging }, -scroll * 0.03f)
     val onPanel = app.pointable.any { it.board?.hit(ray)?.inside == true }
-    val mouseHands = app.mouseHands(ray, mouseDown(), onPanel)
+    val mouseHands = if (plain != null) emptyList() else app.mouseHands(ray, mouseDown(), onPanel)
     // The wheel resizes a floating screen, unless it's over a menu, which it scrolls.
     val wheelGrows = !moving && !onPanel && scroll != 0f && app.growScreen(-scroll * 0.03f)
     // A left click is for buttons and seats only: the player bar is the middle button's.
-    app.point(ray, mouseDown() && !app.mouseBusy && mouseHands.isEmpty(), if (moving || wheelGrows) 0f else scroll, wakes = false)
-    val hand = app.mouseOnSnacks || app.mouseBusy
+    // With just the film, a click on it brings the bar up as well, as in any video player.
+    app.point(ray, mouseDown() && !app.mouseBusy && mouseHands.isEmpty(), if (moving || wheelGrows) 0f else scroll, wakes = plain != null)
+    val hand = plain == null && (app.mouseOnSnacks || app.mouseBusy)
     if (hand != cursorIsHand) {
       cursorIsHand = hand
       glfwSetCursor(window, if (hand) handCursor else 0L)
@@ -366,10 +435,11 @@ class MainWindow(private val options: Options) {
     }
     resize(width, height)
     val projection =
-        Matrix4f().setPerspective(FOV, width.toFloat() / height, Headset.NEAR, Headset.FAR)
-    val eye = Vector3f(stage.eye).add(scriptStep)
+        Matrix4f().setPerspective(plain?.let { 2 * atan(it.tan) } ?: FOV, width.toFloat() / height, Headset.NEAR, Headset.FAR)
+    val eye = if (plain != null) Vector3f(plain.eye.x, plain.eye.y, plain.eye.z) else Vector3f(stage.eye).add(scriptStep)
     val view =
-        Matrix4f().rotateX(-pitch).rotateY(yaw + stage.facing).translate(-eye.x, -eye.y, eye.z)
+        if (plain != null) Matrix4f().translate(-eye.x, -eye.y, eye.z)
+        else Matrix4f().rotateX(-pitch).rotateY(yaw + stage.facing).translate(-eye.x, -eye.y, eye.z)
     target!!.begin()
     stage.draw(projection, view, true, app.boards, emptyList())
     target!!.resolveTo(framebuffer)
@@ -432,7 +502,7 @@ class MainWindow(private val options: Options) {
     val forward = Vector3f(0f, 0f, 1f).rotateX(-pitch).rotateY(turn)
     val down = Vector3f(0f, -1f, 0f).rotateX(-pitch).rotateY(turn)
     val centre = Vector3f(stage.eye).add(scriptStep).fma(1.1f, forward).fma(0.08f, down)
-    return Board(centre, 0.62f, 0.52f, -pitch, turn)
+    return Board(centre, 0.62f, 0.553f, -pitch, turn)
   }
 
   private fun toggleFullScreen() {
@@ -491,8 +561,11 @@ class MainWindow(private val options: Options) {
         headset?.recentre()
         look(0f, 0f)
       }
-      GLFW_KEY_T -> if (!typing()) app.pick(popcorn = false)
-      GLFW_KEY_P -> if (!typing()) app.pick(popcorn = true)
+      // Just the film, filling the monitor, and back to the cinema. Not in a headset.
+      GLFW_KEY_F ->
+          if (!typing() && headset == null) app.onUi { app.model.setPlainFilm(!app.model.plainFilm.value) }
+      GLFW_KEY_T -> if (!typing() && app.plainBar == null) app.pick(popcorn = false)
+      GLFW_KEY_P -> if (!typing() && app.plainBar == null) app.pick(popcorn = true)
       GLFW_KEY_M -> if (!typing() && app.together.active) app.onUi { app.together.setMic(!app.together.state.value.mic) }
       GLFW_KEY_ESCAPE -> app.back()
       GLFW_KEY_BACKSPACE ->
@@ -527,6 +600,8 @@ class MainWindow(private val options: Options) {
 
   fun together(action: (Together) -> Unit) = app.onUi { action(app.together) }
 
+  fun stormAmp(action: (app.marqueevr.stormamp.StormAmpLink) -> Unit) = app.onUi { action(app.stormAmp) }
+
   fun roomCode(): String = app.together.state.value.code
 
   fun room(): String = app.together.state.value.let { "${it.mode} code=${it.code} people=${it.people.map { p -> p.name }} notice=${it.notice} drift=${app.together.drift} film=${app.model.playing.value?.item?.title} chair=${app.model.cinema.value.chair} forwarding=${it.forwarding} passingTo=${it.passingTo} problem=${it.forwardProblem} invitable=${it.invitable} invited=${it.invited} open=${it.openRooms.map { r -> "${r.host}@${r.address}:${r.title}:${r.people}:${r.invited}" }} invite=${it.invite?.host}" }
@@ -556,8 +631,11 @@ class MainWindow(private val options: Options) {
   }
 
   companion object {
-    private const val TITLE = "Marquee VR"
+    private const val TITLE = "StormLight"
     private const val FOV = 1.15f
+
+    /** The player bar's panel: its width over its height. */
+    private const val BAR_SHAPE = 1056f / 653f
   }
 }
 

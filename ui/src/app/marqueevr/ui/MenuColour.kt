@@ -301,7 +301,7 @@ private fun Preview(modifier: Modifier) {
       verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     Label("Preview", size = 14, color = Palette.Muted)
-    Label("Marquee", size = 22, weight = FontWeight.Bold, color = Palette.Bulb)
+    BrandLogo(30.dp)
     Row(
         Modifier.fillMaxWidth().clip(CardShape).background(Palette.Raised2).heightIn(min = 44.dp).padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

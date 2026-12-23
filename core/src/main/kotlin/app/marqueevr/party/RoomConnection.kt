@@ -4,6 +4,7 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -35,7 +36,20 @@ object RoomAddress {
     if (host.isEmpty()) return null
     val hasPort = host.substringAfterLast(':', "").let { it.isNotEmpty() && it.all(Char::isDigit) }
     val chosen = scheme ?: if (hasPort) "ws" else "wss"
+    // Anything that isn't a real address (a port too big, odd characters) is refused here, not later.
+    val real = "${if (chosen == "wss") "https" else "http"}://$host$path".toHttpUrlOrNull() ?: return null
+    if (real.username.isNotEmpty() || real.password.isNotEmpty()) return null
     return "$chosen://$host$path"
+  }
+
+  /** True when what is sent to [url] can't be read on the way: wss, or an address inside the house. */
+  fun guarded(url: String): Boolean {
+    if (url.startsWith("wss://")) return true
+    val host = url.replaceFirst("ws://", "http://").toHttpUrlOrNull()?.host ?: return false
+    val parts = host.split('.').map { it.toIntOrNull() ?: return false }
+    if (parts.size != 4 || parts.any { it !in 0..255 }) return false
+    return parts[0] == 10 || (parts[0] == 172 && parts[1] in 16..31) || (parts[0] == 192 && parts[1] == 168) ||
+        parts[0] == 127
   }
 
   /** This machine's addresses on the home network, for friends in the same house. */
@@ -97,8 +111,13 @@ class RoomConnection(
 
                   override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                     val message = bytes.toByteArray()
-                    if (message.isEmpty()) return
-                    if (message[0].toInt() == Wire.PONG) pong(message) else onMessage(message)
+                    // (Nothing is heard after leaving, and nothing odd from the other end ends the room.)
+                    if (message.isEmpty() || !open) return
+                    try {
+                      if (message[0].toInt() == Wire.PONG) pong(message) else onMessage(message)
+                    } catch (_: java.io.IOException) {
+                    } catch (_: RuntimeException) {
+                    }
                   }
 
                   override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -112,7 +131,7 @@ class RoomConnection(
                       finish(
                           when {
                             response != null && response.code != 101 ->
-                                "The address answered, but not as a Marquee VR room (${response.code})."
+                                "The address answered, but not as a StormLight room (${response.code})."
                             else -> t.message
                           },
                       )
@@ -155,6 +174,7 @@ class RoomConnection(
     return socket.send(message.toByteString())
   }
 
+  /** Ends it from this side. [onClosed] isn't called for that: whoever closes it knows. */
   fun close() {
     open = false
     socket.close(1000, null)
