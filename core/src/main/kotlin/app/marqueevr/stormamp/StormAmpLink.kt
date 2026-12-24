@@ -59,10 +59,6 @@ data class StormAmpState(
     /** An address typed by the viewer. */
     val typed: String = "",
     val error: String? = null,
-    /** The StormAmp on the screen now, or null. */
-    val showing: String? = null,
-    /** Goes up when the page should load again (its sign-in was put back). */
-    val reloads: Int = 0,
 ) {
   data class Connected(
       val address: String,
@@ -84,7 +80,7 @@ data class StormAmpState(
 /**
  * StormLight's links to StormAmp, the music player for a Plex server: finds every StormAmp on the home network
  * (as StormAmp's own apps do: each address on this network's /24 asked for /api/find on port 8765), asks the
- * viewer once for each, then hands that StormAmp the Plex sign-in (its /api/marquee/signin), which gives back a
+ * viewer once for each, then hands that StormAmp the Plex sign-in (its /api/stormlight/signin), which gives back a
  * sign-in of its own for the page. Each StormAmp's sign-in is kept, with the Plex server it plays from (its
  * /api/session says, once signed in), so the StormAmp item opens the one for the Plex server open now.
  *
@@ -100,10 +96,8 @@ class StormAmpLink(
     private val accountName: suspend () -> String?,
     /** The Plex server open in StormLight now (AppModel.serverId). */
     private val plexServer: () -> String?,
-    /** This device's name for StormAmp's list: "Marquee VR on Quest" or "Marquee VR on PC". */
+    /** This device's name for StormAmp's list: "StormLight on Quest" or "StormLight on PC". */
     private val device: String,
-    /** Sets a StormAmp's sign-in cookie in the platform's browser, or with null clears it. */
-    private val setCookie: (address: String, cookie: String?) -> Unit,
 ) {
   // Redirects aren't followed: the sign-in and the cookie go to the address the viewer saw, or nowhere. Each
   // call also has an end, so an address that answers a byte at a time can't hold a look open.
@@ -121,37 +115,37 @@ class StormAmpLink(
           .readTimeout(1500, TimeUnit.MILLISECONDS)
           .callTimeout(3, TimeUnit.SECONDS)
           .build()
+  /** For the library and its pictures: a long list takes longer to send than a sign-in does. */
+  private val media = http.newBuilder().readTimeout(30, TimeUnit.SECONDS).callTimeout(90, TimeUnit.SECONDS).build()
   private val json = Json { ignoreUnknownKeys = true }
   private val links = ArrayList(load())
   private val _state = MutableStateFlow(StormAmpState(connections = listed()))
   val state: StateFlow<StormAmpState> = _state.asStateFlow()
   private var job: Job? = null
 
-  init {
-    // The browser may have lost its cookies (cleared, or its part updated): set each again.
-    links.forEach { setCookie(it.address, it.cookie) }
-  }
-
   /**
-   * The StormAmp item in the menu: the StormAmp for the Plex server open now goes on the screen; with none, the
-   * only one there is (if its Plex server isn't known to be another); otherwise the page lists them, and with
-   * none at all it looks for StormAmp.
+   * The StormAmp to play from: the one for the Plex server open now; with none, the only one there is (if its
+   * Plex server isn't known to be another). Null when there is none, or the viewer has to pick.
    */
-  fun open() {
-    refresh()
+  fun api(): StormAmpApi? {
     val here = plexServer()
-    val pick = links.firstOrNull { here != null && it.plexId == here } ?: links.singleOrNull()?.takeIf { it.plexId == null }
-    when {
-      pick != null -> show(pick.address)
-      links.isEmpty() && _state.value.step == StormAmpState.Step.Idle -> find()
-    }
+    val pick =
+        links.firstOrNull { here != null && it.plexId == here }
+            ?: links.singleOrNull()?.takeIf { it.plexId == null || here == null }
+            ?: return null
+    return StormAmpApi(pick.address, pick.cookie, media)
   }
 
-  fun show(address: String) {
-    if (links.any { it.address == address }) _state.update { it.copy(showing = address) }
-  }
+  /** The StormAmp at [address], which the viewer picked from the list. */
+  fun api(address: String): StormAmpApi? =
+      links.firstOrNull { it.address == address }?.let { StormAmpApi(it.address, it.cookie, media) }
 
-  fun hide() = _state.update { it.copy(showing = null) }
+  /** What StormLight calls itself to StormAmp, and the name it keeps for this device. */
+  val deviceName
+    get() = device
+
+  val deviceKey
+    get() = deviceId()
 
   /** Looks for every StormAmp: the home network, and the addresses that answered before. */
   fun find() {
@@ -198,7 +192,6 @@ class StormAmpLink(
             }
           } else if (links.any { it.address == found.address }) {
             _state.update { it.copy(step = StormAmpState.Step.Idle, typed = "") }
-            show(found.address)
           } else {
             ask(found.address, found.via)
           }
@@ -241,7 +234,6 @@ class StormAmpLink(
             links.removeAll { it.address == address }
             links += link
             save()
-            setCookie(address, link.cookie)
             _state.update {
               it.copy(
                   step = StormAmpState.Step.Idle,
@@ -251,7 +243,6 @@ class StormAmpLink(
                   address = null,
                   via = null,
                   typed = "",
-                  showing = address,
               )
             }
           } catch (e: IOException) {
@@ -306,22 +297,13 @@ class StormAmpLink(
   }
 
   /**
-   * The page found itself signed out. If StormAmp agrees (its owner signed this device out, in Services › Marquee
-   * VR), it's forgotten and asked about again; if the sign-in is still good (the page was quicker than the
-   * browser's copy of it), it's put back and the page loads again.
+   * StormAmp refused the sign-in at [address]. If it says so again when asked (its owner signed this device out,
+   * in Services › Marquee VR), the sign-in is forgotten, and the viewer is asked about connecting again.
    */
   fun signedOut(address: String) {
     val link = links.firstOrNull { it.address == address } ?: return
     scope.launch {
-      val good = withContext(Dispatchers.IO) { stillSignedIn(link) }
-      when (good) {
-        true -> {
-          setCookie(address, link.cookie)
-          _state.update { it.copy(reloads = it.reloads + 1) }
-        }
-        false -> forget(address)
-        null -> {} // (StormAmp didn't answer: left as it is)
-      }
+      if (withContext(Dispatchers.IO) { stillSignedIn(link) } == false) forget(address)
     }
   }
 
@@ -346,9 +328,8 @@ class StormAmpLink(
   private fun forget(address: String) {
     links.removeAll { it.address == address }
     save()
-    setCookie(address, null)
     _state.update {
-      it.copy(connections = listed(), showing = it.showing.takeIf { s -> s != address })
+      it.copy(connections = listed())
     }
   }
 
@@ -397,19 +378,23 @@ class StormAmpLink(
             }
             .toString()
             .toRequestBody("application/json".toMediaType())
-    val request =
-        try {
-          Request.Builder().url("$address/api/marquee/signin").header("X-PPE", "1").post(body).build()
-        } catch (_: IllegalArgumentException) {
-          throw IOException("$address isn't an address StormLight can use.")
-        }
-    val cookie =
-        http.newCall(request).execute().use { response ->
-          val text = response.capped()
-          val answer = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
-          if (!response.isSuccessful) throw IOException(answer.text("error") ?: "StormAmp said no (${response.code}).")
-          answer.text("cookie") ?: throw IOException("StormAmp didn't send a sign-in.")
-        }
+    // StormAmp's address for it now, and the one an older StormAmp has: tried when the first isn't known there.
+    fun ask(path: String, last: Boolean): String? {
+      val request =
+          try {
+            Request.Builder().url(address + path).header("X-PPE", "1").post(body).build()
+          } catch (_: IllegalArgumentException) {
+            throw IOException("$address isn't an address StormLight can use.")
+          }
+      return http.newCall(request).execute().use { response ->
+        val text = response.capped()
+        val answer = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
+        if (!last && response.code in OLDER) return@use null
+        if (!response.isSuccessful) throw IOException(answer.text("error") ?: "StormAmp said no (${response.code}).")
+        answer.text("cookie") ?: throw IOException("StormAmp didn't send a sign-in.")
+      }
+    }
+    val cookie = ask(SIGN_IN, last = false) ?: ask(SIGN_IN_BEFORE, last = true)!!
     return StormAmpConnection(address, cookie, plexOf(address, cookie))
   }
 
@@ -486,6 +471,10 @@ class StormAmpLink(
 
   companion object {
     const val PORT = 8765
+    private const val SIGN_IN = "/api/stormlight/signin"
+    /** As it was while the app was Marquee VR, and what a StormAmp not yet updated says of [SIGN_IN]. */
+    private const val SIGN_IN_BEFORE = "/api/marquee/signin"
+    private val OLDER = setOf(401, 404, 405)
     private const val KEY_FOUND = "stormamp_found"
     private const val KEY_LINKS = "stormamp_links"
     private const val KEY_DEVICE = "stormamp_device_id"

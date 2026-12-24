@@ -6,7 +6,11 @@ import java.nio.ByteOrder
 import org.joml.Matrix4f
 import org.joml.Vector4f
 
-class Program(vertex: String, fragment: String) {
+/**
+ * [perEye]: the uniforms (as declared, "mat4 camera") that differ between the eyes, for a program that
+ * draws both eyes at once with the headset's multiview; empty for one eye at a time.
+ */
+class Program(vertex: String, fragment: String, private val perEye: List<String> = emptyList()) {
   private val id = glCreateProgram()
   private val locations = HashMap<String, Int>()
 
@@ -14,7 +18,7 @@ class Program(vertex: String, fragment: String) {
     val shaders =
         listOf(GL_VERTEX_SHADER to vertex, GL_FRAGMENT_SHADER to fragment).map { (type, source) ->
           val shader = glCreateShader(type)
-          glShaderSource(shader, GL.header + source)
+          glShaderSource(shader, forEyes(source, type))
           glCompileShader(shader)
           check(glGetShaderi(shader, GL_COMPILE_STATUS) == GL_TRUE) { glGetShaderInfoLog(shader) }
           glAttachShader(id, shader)
@@ -24,6 +28,23 @@ class Program(vertex: String, fragment: String) {
     check(glGetProgrami(id, GL_LINK_STATUS) == GL_TRUE) { glGetProgramInfoLog(id) }
     shaders.forEach(::glDeleteShader)
   }
+
+  /** Each uniform of [perEye] becomes a pair, and the shader's own name for it means this eye's one. */
+  private fun forEyes(source: String, type: Int): String {
+    if (perEye.isEmpty()) return GL.header + source
+    // An extension has to come right after the version, before the header's precision lines.
+    val header = GL.header.replaceFirst("\n", "\n#extension GL_OVR_multiview2 : require\n")
+    val views = if (type == GL_VERTEX_SHADER) "layout(num_views = 2) in;\n" else ""
+    return perEye.fold(header + views + source) { text, uniform ->
+      val name = uniform.substringAfter(' ')
+      text.replace("uniform $uniform;", "uniform ${uniform}Eyes[2];\n#define $name ${name}Eyes[gl_ViewID_OVR]\n")
+    }
+  }
+
+  private val eyeNames = perEye.associate { it.substringAfter(' ').let { name -> name to List(2) { i -> "${name}Eyes[$i]" } } }
+
+  /** The name of [name]'s uniform for the eye at [index] of those drawn together. */
+  private fun of(name: String, index: Int) = eyeNames[name]?.get(index) ?: name
 
   private fun at(name: String) = locations.getOrPut(name) { glGetUniformLocation(id, name) }
 
@@ -36,6 +57,11 @@ class Program(vertex: String, fragment: String) {
   private val matrixValues = FloatArray(16)
 
   fun set(name: String, matrix: Matrix4f) = glUniformMatrix4fv(at(name), false, matrix.get(matrixValues))
+
+  /** Sets a uniform of [perEye] for one eye. */
+  fun set(name: String, eye: Int, x: Float, y: Float, z: Float, w: Float) = set(of(name, eye), x, y, z, w)
+
+  fun set(name: String, eye: Int, matrix: Matrix4f) = set(of(name, eye), matrix)
 
   fun set(name: String, unit: Int) = glUniform1i(at(name), unit)
 }
@@ -74,6 +100,12 @@ class VertexBuffer(private vararg val sizes: Int) {
   fun draw(mode: Int = GL_TRIANGLES) {
     glBindVertexArray(array)
     if (indexed) glDrawElements(mode, count, GL_UNSIGNED_INT, 0L) else glDrawArrays(mode, 0, count)
+  }
+
+  /** Only [count] of the corners in its order, from the one at [first]. */
+  fun drawPart(first: Int, count: Int) {
+    glBindVertexArray(array)
+    glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, first * 4L)
   }
 }
 

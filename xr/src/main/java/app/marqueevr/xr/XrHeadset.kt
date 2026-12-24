@@ -10,9 +10,7 @@ import app.marqueevr.party.Head
 import app.marqueevr.scene.HandInput
 import app.marqueevr.scene.HandShape
 import app.marqueevr.scene.Ray
-import app.marqueevr.scene.Stage
-import app.marqueevr.scene.gl.GL_FRAMEBUFFER_SRGB
-import app.marqueevr.scene.gl.glEnable
+import app.marqueevr.scene.EyeView
 import app.marqueevr.scene.gl.GL_FRAMEBUFFER
 import app.marqueevr.scene.gl.glBindFramebuffer
 import app.marqueevr.scene.gl.glViewport
@@ -32,7 +30,10 @@ object XrNative {
   /** Starts OpenXR and an OpenGL ES context on this thread. Returns why it failed, or null. */
   @JvmStatic external fun create(activity: Activity): String?
 
-  /** The eye picture's width and height, whether the real room can show, whether eyes are smoothed. */
+  /**
+   * The eye picture's width and height, whether the real room can show, whether eyes are smoothed,
+   * whether a layer can be curved, and whether both eyes are drawn at once.
+   */
   @JvmStatic external fun info(): IntArray
 
   @JvmStatic external fun name(): String
@@ -43,13 +44,23 @@ object XrNative {
   /** Waits for the next frame and fills [frame] (see the layout in xr.cpp). */
   @JvmStatic external fun beginFrame(frame: FloatArray): Boolean
 
-  /** The framebuffer for the eye's next picture, or -1. */
+  /** Goes back to a picture for each eye by itself, before the first frame. */
+  @JvmStatic external fun separateEyes(): Boolean
+
+  /** Makes glReadPixels read the left eye's picture ([on]), then puts things back. */
+  @JvmStatic external fun readLeft(on: Boolean)
+
+  /** The framebuffer for the eye's next picture (eye 0's for both, when they are drawn at once), or -1. */
   @JvmStatic external fun acquire(eye: Int): Int
 
   @JvmStatic external fun release(eye: Int)
 
-  /** Copies the film's picture to its own layer (see xr.cpp). False when the layer can't show it. */
-  @JvmStatic external fun film(framebuffer: Int, width: Int, height: Int, fresh: Boolean): Boolean
+  /** The film's own layer (see xr.cpp): whether it has a picture, and drawing the next one into it. */
+  @JvmStatic external fun filmReady(width: Int, height: Int): Boolean
+
+  @JvmStatic external fun filmBegin(width: Int, height: Int): Int
+
+  @JvmStatic external fun filmEnd(): Boolean
 
   /** The headset's own model of a hand, in the cinema (see xr.cpp). Returns the size [out] needs. */
   @JvmStatic external fun handMesh(hand: Int, matrix: FloatArray, out: FloatArray): Int
@@ -88,7 +99,12 @@ class XrHeadset(activity: Activity) {
   /** What the controllers' buttons do. */
   var pads = PadMap()
 
-  private val curvedLayers: Boolean
+  /** Whether a layer of the headset's own can be curved. */
+  val curvedLayers: Boolean
+
+  /** Whether both eyes are drawn at once (multiview). */
+  var bothEyes: Boolean
+    private set
 
   /** Where the viewer's head is and which way it looks, in the cinema, as of this frame. */
   var viewerHead: Head? = null
@@ -107,7 +123,14 @@ class XrHeadset(activity: Activity) {
     eyeHeight = info[1]
     passthrough = info[2] != 0
     curvedLayers = info[4] != 0
+    bothEyes = info[5] != 0
     name = XrNative.name()
+  }
+
+  /** Draws the eyes one by one from now on. Before the first frame. */
+  fun separateEyes() {
+    if (!XrNative.separateEyes()) throw HeadsetException(XrNative.error())
+    bothEyes = false
   }
 
   fun recentre() {
@@ -148,13 +171,13 @@ class XrHeadset(activity: Activity) {
 
   /**
    * Waits for the next frame and draws it. [prepare] runs once with fresh [input], then [draw] runs
-   * once per eye. [eye] is where the viewer's head belongs in the cinema.
+   * once per eye, or once for both. [eye] is where the viewer's head belongs in the cinema.
    */
   fun frame(
       eye: () -> Vector3f,
       showsRoom: () -> Boolean,
       prepare: () -> Unit,
-      draw: (projection: Matrix4f, view: Matrix4f, left: Boolean) -> Unit,
+      draw: (eyes: List<EyeView>) -> Unit,
       screen: () -> ScreenPlacement? = { null },
       split: () -> Stereo = { Stereo.Mono },
   ) {
@@ -168,12 +191,15 @@ class XrHeadset(activity: Activity) {
     val drawn = frame[0] > 0 && frame[1] > 0
     if (drawn) {
       val world = worldFromLocal(eye())
-      for (i in 0..1) {
+      val eyes = List(2) { i ->
+        EyeView(projection(10 + 11 * i + 7), Matrix4f(world).mul(pose(10 + 11 * i)).invert(), left = i == 0)
+      }
+      for ((i, seen) in (if (bothEyes) listOf(eyes) else eyes.map(::listOf)).withIndex()) {
         val framebuffer = XrNative.acquire(i)
         if (framebuffer < 0) throw HeadsetException(XrNative.error())
         glBindFramebuffer(GL_FRAMEBUFFER, framebuffer)
         glViewport(0, 0, eyeWidth, eyeHeight)
-        draw(projection(10 + 11 * i + 7), Matrix4f(world).mul(pose(10 + 11 * i)).invert(), i == 0)
+        draw(seen)
         if (i == 0) afterLeftEye?.invoke(eyeWidth, eyeHeight)
         XrNative.release(i)
       }
@@ -184,7 +210,7 @@ class XrHeadset(activity: Activity) {
 
   private val models = Array(2) { FloatArray(0) }
 
-  /** The viewer's bare hands to draw, as [Stage.hands] wants them. */
+  /** The viewer's bare hands to draw, as the stage's hands want them. */
   fun handShapes(eye: Vector3f): List<FloatArray> {
     val matrix = worldFromLocal(eye).get(FloatArray(16))
     val head = viewerHead?.at?.let { Vector3f(it.x, it.y, it.z) } ?: eye
@@ -201,22 +227,6 @@ class XrHeadset(activity: Activity) {
   }
 
   private val thumbs = IntArray(2)
-
-  private var filmCount = -1
-
-  /**
-   * Puts the film's newest picture on a layer of its own, straight to the display, which is
-   * sharper than by way of the scene. False where that can't be done.
-   */
-  fun showFilm(stage: Stage): Boolean {
-    val film = stage.film ?: return false
-    val place = stage.placement ?: return false
-    if (place.radius != null && !curvedLayers) return false
-    glEnable(GL_FRAMEBUFFER_SRGB) // Colours are copied as they are only while this is on.
-    val shown = XrNative.film(stage.filmFramebuffer, film.width, film.height, stage.filmCount != filmCount)
-    if (shown) filmCount = stage.filmCount
-    return shown
-  }
 
   /** The film layer's place in the runtime's coordinates (see endFrame in xr.cpp). */
   private fun filmLayer(place: ScreenPlacement, split: Stereo, eye: Vector3f): FloatArray {
@@ -365,5 +375,8 @@ class XrHeadset(activity: Activity) {
 
     /** XR_SESSION_STATE_FOCUSED: the app has the controllers, with no system menu over it. */
     const val FOCUSED = 5
+
+    /** XR_SESSION_STATE_VISIBLE: the viewer sees the app, though maybe behind the system menu. */
+    const val VISIBLE = 4
   }
 }

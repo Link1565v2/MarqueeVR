@@ -597,7 +597,100 @@ public class MakeBrand {
       g.setColor(AMBER);
       g.fill(light);
     }), new File("branding/stormlight-logo.png"));
+    steam(mark, storm, light, wordWidth);
     System.out.println("Drew StormLight's artwork from " + svg);
+  }
+
+  // ---------------------------------------------------------------- Steam's library
+
+  /** A stormy night: charcoal, an amber glow, and faint bolts falling across it. */
+  static void storm(Graphics2D g, Mark mark, int w, int h, double glowX, double glowY) {
+    g.setPaint(new java.awt.GradientPaint(0, 0, NIGHT, 0, h, new Color(0x0B, 0x0B, 0x0A)));
+    g.fillRect(0, 0, w, h);
+    float reach = (float) (Math.max(w, h) * 0.62);
+    g.setPaint(new java.awt.RadialGradientPaint(new java.awt.geom.Point2D.Double(glowX, glowY), reach,
+        new float[] {0f, 0.45f, 1f},
+        new Color[] {new Color(0xE5, 0xA0, 0x0D, 70), new Color(0xE5, 0xA0, 0x0D, 18), new Color(0xE5, 0xA0, 0x0D, 0)}));
+    g.fillRect(0, 0, w, h);
+    Shape bolt = mark.tinted.get(0).shape;
+    Rectangle2D box = bolt.getBounds2D();
+    // Places across the picture and sizes against its shorter side, the same in every shape.
+    double[][] bolts = {{0.10, 0.30, 0.95, 26}, {0.90, 0.24, 0.75, 20}, {0.30, 0.86, 0.50, 14}, {0.74, 0.80, 0.62, 16}, {0.52, 0.10, 0.34, 10}};
+    for (double[] b : bolts) {
+      double tall = Math.min(w, h) * b[2], scale = tall / box.getHeight();
+      AffineTransform place = AffineTransform.getTranslateInstance(w * b[0], h * b[1]);
+      place.scale(scale, scale);
+      place.translate(-box.getCenterX(), -box.getCenterY());
+      g.setColor(new Color(0xE5, 0xA0, 0x0D, (int) b[3]));
+      g.fill(place.createTransformedShape(bolt));
+    }
+  }
+
+  /** The mark with the name beside it ([stacked] false) or under it, centred on cx, cy. */
+  static void lockup(Graphics2D g, Mark mark, Shape storm, Shape light, double wordWidth, double cx, double cy,
+      double markSize, double nameTall, boolean stacked) {
+    double nameWide = wordWidth * nameTall / 100, gap = markSize * 0.16;
+    double mx, my, nx, ny;
+    if (stacked) {
+      double tall = markSize + gap + nameTall;
+      mx = cx - markSize / 2;
+      my = cy - tall / 2;
+      nx = cx - nameWide / 2;
+      ny = my + markSize + gap;
+    } else {
+      double wide = markSize + gap + nameWide;
+      mx = cx - wide / 2;
+      my = cy - markSize / 2;
+      nx = mx + markSize + gap;
+      ny = cy - nameTall / 2;
+    }
+    mark.draw(g, mx, my, markSize, WHITE, 512);
+    AffineTransform before = g.getTransform();
+    g.translate(nx, ny);
+    g.scale(nameTall / 100, nameTall / 100);
+    g.setColor(WHITE);
+    g.fill(storm);
+    g.setColor(AMBER);
+    g.fill(light);
+    g.setTransform(before);
+  }
+
+  static void line(Graphics2D g, String text, double cx, double y, float size, Color ink) {
+    g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+    Font f = new Font("Segoe UI", Font.PLAIN, 1).deriveFont(size);
+    var glyphs = f.createGlyphVector(g.getFontRenderContext(), text);
+    g.setColor(ink);
+    g.fill(glyphs.getOutline((float) (cx - glyphs.getLogicalBounds().getWidth() / 2), (float) y));
+  }
+
+  /**
+   * The pictures Steam shows for a game in its library, which the setup and StormLight's own
+   * "Add to Steam" put in Steam's grid folder: the tall cover, the wide one, the banner across the
+   * game's page, and the name Steam lays over that banner.
+   */
+  static void steam(Mark mark, Shape storm, Shape light, double wordWidth) throws Exception {
+    File out = new File("desktop/installer/steam");
+    Color muted = new Color(0xC9, 0xC7, 0xC0);
+    String about = "Your Plex library in a virtual cinema";
+    write(picture(600, 900, 512, g -> {
+      storm(g, mark, 600, 900, 300, 330);
+      lockup(g, mark, storm, light, wordWidth, 300, 400, 330, 84, true);
+      line(g, about, 300, 700, 27f, muted);
+    }), new File(out, "portrait.png"));
+    write(picture(920, 430, 512, g -> {
+      storm(g, mark, 920, 430, 460, 200);
+      lockup(g, mark, storm, light, wordWidth, 460, 190, 180, 84, false);
+      line(g, about, 460, 372, 26f, muted);
+    }), new File(out, "wide.png"));
+    write(picture(1920, 620, 512, g -> {
+      storm(g, mark, 1920, 620, 1380, 280);
+      // The name goes over the left of this in Steam, so the mark sits to the right.
+      mark.draw(g, 1160, 90, 440, new Color(255, 255, 255, 235), 512);
+    }), new File(out, "hero.png"));
+    write(picture(1280, 360, 512, g -> {
+      lockup(g, mark, storm, light, wordWidth, 640, 150, 230, 118, false);
+      line(g, about, 640, 332, 38f, new Color(0xE8, 0xE6, 0xE0));
+    }), new File(out, "logo.png"));
   }
 
   public static void main(String[] args) throws Exception {

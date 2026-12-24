@@ -19,19 +19,25 @@ import org.lwjgl.system.MemoryUtil
  */
 @OptIn(ExperimentalComposeUiApi::class)
 class UiPanel(
-    widthDp: Int,
-    heightDp: Int,
-    density: Float,
+    override val width: Int,
+    override val height: Int,
+    density: Density,
     context: CoroutineContext,
     content: @Composable () -> Unit,
 ) : Surface {
-  override val width = (widthDp * density).toInt()
-  override val height = (heightDp * density).toInt()
+  /** A panel laid out at [widthDp] by [heightDp], with [density] pixels to each. */
+  constructor(
+      widthDp: Int,
+      heightDp: Int,
+      density: Float,
+      context: CoroutineContext,
+      content: @Composable () -> Unit,
+  ) : this((widthDp * density).toInt(), (heightDp * density).toInt(), Density(density), context, content)
 
   @Volatile override var visible = false
 
   private val scene =
-      ImageComposeScene(width, height, Density(density), coroutineContext = context, content = content)
+      ImageComposeScene(width, height, density, coroutineContext = context, content = content)
   private val pixels = MemoryUtil.memAlloc(width * height * 4)
   private var changed = false
   private var drawn = false
@@ -46,6 +52,16 @@ class UiPanel(
         MemoryUtil.memCopy(source.addr, MemoryUtil.memAddress(pixels), width * height * 4L)
         changed = true
       }
+    }
+  }
+
+  /** Gives its memory back. It can't be drawn or uploaded after. */
+  fun close() {
+    visible = false
+    scene.close()
+    synchronized(pixels) {
+      changed = false
+      MemoryUtil.memFree(pixels)
     }
   }
 

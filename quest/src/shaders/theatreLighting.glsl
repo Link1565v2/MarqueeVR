@@ -164,9 +164,11 @@ vec3 roomLight(
 // Reflections of the screen and the lamps.
 // toEye: direction to the viewer. tint: own colour, which metals give to their reflections.
 // soft: least blur. Between corners that are far apart, sharp reflections would become triangles.
+// bend: how far the normal turns within a pixel. Thin rounded trim mirrors a wide sweep of the room in
+// each pixel. Showing one direction of it would make the trim glitter as the head moves.
 vec3 reflections(
     sampler2D film, vec3 position, vec3 normal, vec3 toEye, float gloss, vec3 tint, vec4 baked,
-    vec4 screen, vec4 params, float soft) {
+    vec4 screen, vec4 params, float soft, float bend) {
   if (gloss <= 0.0) return vec3(0.0);
   bool metal = gloss > 1.0;
   if (metal) gloss -= 1.0;
@@ -182,12 +184,15 @@ vec3 reflections(
     float travel = (screen.z - position.z) / ray.z;
     vec2 hit = (position.xy + ray.xy * travel - screen.xy) / size + 0.5;
     float blur = clamp((1.02 - gloss) * travel / size.x, soft, 0.6);
-    vec2 edge = smoothstep(vec2(-blur), vec2(blur), hit) *
-        smoothstep(vec2(-blur), vec2(blur), 1.0 - hit);
+    // A ray that skims along the screen crosses it quickly as it turns, hence the second ray.z.
+    vec2 sweep = min(4.0 * bend * abs(travel) / (size * ray.z), vec2(20.0));
+    vec2 wide = sqrt(blur * blur + sweep * sweep);
+    // The wider the blur, the dimmer: the light is spread out, not added to.
+    vec2 edge = smoothstep(-wide, wide, hit) - smoothstep(-wide, wide, hit - 1.0);
     float seen = edge.x * edge.y * step(0.0, travel);
     if (seen > 0.0) {
       vec2 uv = clamp(vec2(hit.x, 1.0 - hit.y), 0.01, 0.99) * params.zw;
-      result += filmColour(film, uv, clamp(9.0 + log2(blur), 2.0, 8.0)) * seen * baked.a;
+      result += filmColour(film, uv, clamp(9.0 + log2(max(wide.x, wide.y)), 2.0, 8.0)) * seen * baked.a;
     }
   }
   // Corners that face away only show at the rim, where a full reflection would flash.

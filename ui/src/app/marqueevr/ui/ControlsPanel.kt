@@ -68,6 +68,7 @@ private enum class Sheet {
   Cinema,
   Picture,
   Tracks,
+  View,
 }
 
 /**
@@ -77,6 +78,7 @@ private enum class Sheet {
  * (0 to 1): the rest is see-through, and a pointer must pass through it rather than stop there.
  * [sharpFilm]: this version can show the film on a layer of its own, which can be switched off.
  * [plain]: this version has a flat screen (a monitor or a phone) and can show just the film on it.
+ * [view]: on a PC's monitor, the menu of full screen cinema, full screen film and a window.
  * [cinema]: false where there is no cinema to set up (a phone, which only shows the film).
  * [onHide] puts the bar away until the viewer asks for it again.
  */
@@ -90,6 +92,7 @@ fun ControlsPanel(
     sharpFilm: Boolean = false,
     plain: Boolean = false,
     cinema: Boolean = true,
+    view: ViewSwitch? = null,
     onHide: () -> Unit,
 ) {
   FollowMenuColour(model)
@@ -101,7 +104,16 @@ fun ControlsPanel(
   // Starts closed for each film.
   var sheet by remember(state.item.ratingKey) { mutableStateOf(Sheet.None) }
   LaunchedEffect(sheet) { onSheet(sheet != Sheet.None) }
-  BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+  // An open sheet (Full screen, Cinema and the rest) closes at a click anywhere else, on the bar or off it.
+  val menu = remember { MenuBounds() }
+  val away = view?.away?.collectAsState()?.value
+  LaunchedEffect(away) { sheet = Sheet.None }
+  androidx.compose.runtime.SideEffect { view?.barOpen = sheet != Sheet.None }
+  androidx.compose.runtime.DisposableEffect(view) { onDispose { view?.barOpen = false } }
+  BoxWithConstraints(
+      Modifier.fillMaxSize().closesMenu(view != null && sheet != Sheet.None, menu) { sheet = Sheet.None },
+      contentAlignment = Alignment.BottomCenter,
+  ) {
   val whole = constraints.maxHeight.coerceAtLeast(1)
   Column(
       Modifier.fillMaxWidth().onSizeChanged { onFilled(it.height / whole.toFloat()) },
@@ -114,6 +126,7 @@ fun ControlsPanel(
               .fillMaxWidth()
               .clip(PanelShape)
               .background(Palette.Background)
+              .menuPart(menu, 0)
               .verticalScroll(rememberScrollState())
               .padding(24.dp),
           verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -121,11 +134,16 @@ fun ControlsPanel(
         when (sheet) {
           Sheet.Cinema -> CinemaSheet(model, environments)
           Sheet.Picture -> PictureSheet(state, model, sharpFilm)
+          Sheet.View ->
+              if (view != null) {
+                Label("Full screen", size = 20, weight = FontWeight.SemiBold)
+                ViewOptions(view, film = state.format.projection == Projection.Flat) { sheet = Sheet.None }
+              }
           else -> TracksSheet(state, model)
         }
       }
     }
-    Transport(state, model, sheet, plain, cinema, onHide) { sheet = if (sheet == it) Sheet.None else it }
+    Transport(state, model, sheet, plain, cinema, view, menu, onHide) { sheet = if (sheet == it) Sheet.None else it }
   }
   }
 }
@@ -137,6 +155,8 @@ private fun Transport(
     sheet: Sheet,
     plain: Boolean,
     cinema: Boolean,
+    view: ViewSwitch?,
+    menu: MenuBounds,
     onHide: () -> Unit,
     onSheet: (Sheet) -> Unit,
 ) {
@@ -171,12 +191,16 @@ private fun Transport(
       }
       if (state.error != null) Pill("Try again", selected = true) { model.retry() }
       if (!guest) SkipButton(model)
-      if (plain && state.format.projection == Projection.Flat) {
+      // A PC has the menu of all three views; a phone only switches just the film.
+      if (view != null) {
+        SheetButton("Full screen", ViewMenuIcon, sheet == Sheet.View, Modifier.menuPart(menu, 1)) { onSheet(Sheet.View) }
+      } else if (plain && state.format.projection == Projection.Flat) {
         val on by model.plainFilm.collectAsState()
-        RoundButton(
-            if (on) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-            if (on) "Back to the cinema" else "Just the film, full screen",
-            size = 48.dp,
+        // Labelled, with its key: as a bare icon nobody found it.
+        Pill(
+            if (on) "Back to the cinema (F)" else "Full screen (F)",
+            icon = if (on) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+            selected = on,
         ) {
           model.setPlainFilm(!on)
         }
@@ -188,7 +212,7 @@ private fun Transport(
     SeekBar(model, enabled = !guest)
 
     Row(verticalAlignment = Alignment.CenterVertically) {
-      if (cinema) SheetButton("Cinema", Icons.Default.Theaters, sheet == Sheet.Cinema) { onSheet(Sheet.Cinema) }
+      if (cinema) SheetButton("Cinema", Icons.Default.Theaters, sheet == Sheet.Cinema, Modifier.menuPart(menu, 2)) { onSheet(Sheet.Cinema) }
       Spacer(Modifier.weight(1f))
       if (guest) {
         Label("The host controls playback", color = Palette.Muted)
@@ -214,10 +238,10 @@ private fun Transport(
       }
       Spacer(Modifier.weight(1f))
       Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        SheetButton("Picture", Icons.Default.AspectRatio, sheet == Sheet.Picture) {
+        SheetButton("Picture", Icons.Default.AspectRatio, sheet == Sheet.Picture, Modifier.menuPart(menu, 3)) {
           onSheet(Sheet.Picture)
         }
-        SheetButton("Audio & subtitles", Icons.Default.Subtitles, sheet == Sheet.Tracks) {
+        SheetButton("Audio & subtitles", Icons.Default.Subtitles, sheet == Sheet.Tracks, Modifier.menuPart(menu, 4)) {
           onSheet(Sheet.Tracks)
         }
       }
@@ -296,8 +320,9 @@ private fun SheetButton(
     text: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     open: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
-) = Pill(text, icon = icon, selected = open, onClick = onClick)
+) = Pill(text, modifier, icon = icon, selected = open, onClick = onClick)
 
 // ---- Sheets ----
 
@@ -473,7 +498,7 @@ private fun Setting(
 }
 
 @Composable
-private fun sliderColors() =
+internal fun sliderColors() =
     SliderDefaults.colors(
         thumbColor = Palette.Bulb,
         activeTrackColor = Palette.Bulb,

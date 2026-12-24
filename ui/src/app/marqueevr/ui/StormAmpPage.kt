@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.marqueevr.stormamp.Music
 import app.marqueevr.stormamp.StormAmpLink
 import app.marqueevr.stormamp.StormAmpState
 import app.marqueevr.stormamp.StormAmpState.Step
@@ -29,7 +30,7 @@ import app.marqueevr.stormamp.StormAmpState.Step
  * disconnect), finding others, and asking once before signing in to each.
  */
 @Composable
-internal fun StormAmpPage(link: StormAmpLink) {
+internal fun StormAmpPage(link: StormAmpLink, music: Music? = null, onDone: () -> Unit = {}) {
   val state by link.state.collectAsState()
   LaunchedEffect(Unit) { link.refresh() }
   val wide = Modifier.widthIn(max = 680.dp)
@@ -37,11 +38,20 @@ internal fun StormAmpPage(link: StormAmpLink) {
       Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(32.dp, 28.dp),
       verticalArrangement = Arrangement.spacedBy(14.dp),
   ) {
-    Label("StormAmp", size = 30, weight = FontWeight.Bold)
-    if (state.connections.isEmpty() && state.step == Step.Idle) {
-      Label("Your music and StormAmp's visualisers on the big screen.", wide, color = Palette.Muted, lines = 2)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+      Label("StormAmp", size = 30, weight = FontWeight.Bold)
+      if (music != null) Pill("Back to Music", selected = true, onClick = onDone)
     }
-    state.connections.forEach { Connected(it, state.showing == it.address, link) }
+    if (state.connections.isEmpty() && state.step == Step.Idle) {
+      Label("Your music, music videos and audiobooks from StormAmp, here in StormLight.", wide, color = Palette.Muted, lines = 2)
+    }
+    val using = music?.state?.collectAsState()?.value?.address
+    state.connections.forEach { c ->
+      Connected(c, using == c.address, link) {
+        music?.use(c.address)
+        onDone()
+      }
+    }
     when (state.step) {
       Step.Idle ->
           Pill(if (state.connections.isEmpty()) "Find StormAmp" else "Find Another StormAmp", selected = state.connections.isEmpty()) {
@@ -60,7 +70,7 @@ internal fun StormAmpPage(link: StormAmpLink) {
 
 /** One StormAmp this device is signed in to. */
 @Composable
-private fun Connected(c: StormAmpState.Connected, showing: Boolean, link: StormAmpLink) {
+private fun Connected(c: StormAmpState.Connected, using: Boolean, link: StormAmpLink, onUse: () -> Unit) {
   Row(
       Modifier.widthIn(max = 680.dp).fillMaxWidth().clip(CardShape).background(Palette.Raised).padding(16.dp, 12.dp),
       verticalAlignment = Alignment.CenterVertically,
@@ -78,7 +88,7 @@ private fun Connected(c: StormAmpState.Connected, showing: Boolean, link: StormA
           color = Palette.Muted,
       )
     }
-    Pill(if (showing) "On Screen" else "Show", selected = true) { link.show(c.address) }
+    Pill(if (using) "In Use" else "Use", selected = true, onClick = onUse)
     Pill("Disconnect") { link.disconnect(c.address) }
   }
 }
@@ -134,32 +144,5 @@ private fun Asking(state: StormAmpState, link: StormAmpLink, wide: Modifier) {
       Pill("Connect", selected = true) { link.connect() }
       Pill("Not now") { link.notNow() }
     }
-  }
-}
-
-/**
- * The strip under StormAmp's page on PC: back to StormLight, and the keys while one of the page's text boxes is in
- * use. The rest of its panel is left clear.
- */
-@Composable
-fun StormAmpBar(
-    address: String,
-    typing: Boolean,
-    onBack: () -> Unit,
-    onHideKeys: () -> Unit,
-    onType: (String) -> Unit,
-    onErase: () -> Unit,
-) {
-  Column(Modifier.fillMaxWidth().clip(CardShape).background(Palette.Background)) {
-    Row(
-        Modifier.fillMaxWidth().background(Palette.Raised).padding(horizontal = 14.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-      Pill("Back to StormLight", selected = true, onClick = onBack)
-      Label("StormAmp · $address", Modifier.weight(1f), size = 15, color = Palette.Muted)
-      if (typing) Pill("Hide Keys", onClick = onHideKeys)
-    }
-    if (typing) VrKeyboard(onType, onErase = onErase)
   }
 }

@@ -36,12 +36,6 @@ class PlainView(val eye: V3, val tan: Float, val aspect: Float) {
     return Panel(V3(eye.x, eye.y - halfHeight * 0.98f + height / 2, eye.z + away), width, height)
   }
 
-  /** A panel [width] by [height] metres in the middle of the view, shrunk to fit if it must be. */
-  fun middlePanel(width: Float, height: Float, away: Float = 1f): Panel {
-    val scale = min(1f, min(2 * tan * away * aspect * 0.9f / width, 2 * tan * away * 0.9f / height))
-    return Panel(V3(eye.x, eye.y, eye.z + away), width * scale, height * scale)
-  }
-
   companion object {
     /**
      * True when the film should be shown plainly: the viewer [wanted] it, and a film on a flat

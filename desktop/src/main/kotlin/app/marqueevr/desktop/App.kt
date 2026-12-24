@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.marqueevr.AppModel
 import app.marqueevr.cinema.PadAction
+import app.marqueevr.cinema.PanelMove
 import app.marqueevr.cinema.SeatPick
 import app.marqueevr.Route
 import app.marqueevr.cinema.CinemaLayout
@@ -42,8 +43,10 @@ import app.marqueevr.party.Head
 import app.marqueevr.party.RoomMode
 import app.marqueevr.party.Together
 import app.marqueevr.ui.ControlsPanel
+import app.marqueevr.stormamp.Music
 import app.marqueevr.stormamp.StormAmpLink
-import app.marqueevr.ui.StormAmpBar
+import app.marqueevr.stormamp.Visualiser
+import app.marqueevr.ui.MusicScreen
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
@@ -52,6 +55,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -88,14 +92,51 @@ class App(options: Options) {
 
   val boards: List<SceneBoard>
 
-  /** StormAmp, the music player, on the big screen: its link, its page, and whether one of its text boxes is in use. */
+  /** StormAmp, the music player: the link to it, and its part of the menu with the songs it plays. */
   lateinit var stormAmp: StormAmpLink
     private set
-  private lateinit var web: WebPanel
-  val stormAmpTyping = MutableStateFlow(false)
+
+  lateinit var music: Music
+    private set
+
+  /** StormAmp's own visualisers on the big screen: a page of its own, only looked at (Chromium, started when first wanted). */
+  private val web = WebPanel(1920, 1200, 1.5, options.data)
+
+  /** [Music.typing] as the UI thread last saw it, for the window's thread to read. */
+  @Volatile private var musicSearch = false
+
+  /** True while StormAmp's search is open in the menu: what the keyboard types goes to [Music.type]. */
+  val musicTyping
+    get() = musicSearch && model.playing.value == null
 
   /** True while a headset shows the cinema: just the film on the monitor isn't offered then. */
   val headsetOn = MutableStateFlow(false)
+
+  /** How the window shows now, and the view just picked from the menu, for the window to take up. */
+  val viewMode = MutableStateFlow(app.marqueevr.ui.ViewMode.Window)
+  @Volatile var viewWanted: app.marqueevr.ui.ViewMode? = null
+  private val view =
+      app.marqueevr.ui.ViewSwitch(viewMode) {
+        // The window first: it then knows this full screen was asked for, not just the film's own.
+        viewWanted = it
+        // With a song on, "just the film" is just its visualiser, for this song's while only.
+        if (songShown) plainSong = it == app.marqueevr.ui.ViewMode.FilmFull
+        else model.setPlainFilm(it == app.marqueevr.ui.ViewMode.FilmFull)
+      }
+
+  /** True while the menu is put away for a song (Hide menu in StormAmp's part of it). */
+  val menuHidden
+    get() = songShown && music.state.value.menuHidden
+
+  /** True while a song is what the big screen shows. */
+  val songShown
+    get() = model.playing.value == null && music.onScreen
+
+  /**
+   * Just the song's visualiser fills the window, with no cinema or menu round it (F, or Full screen in the
+   * menus), until F or Esc. Never kept: the menu is where songs are chosen, so each visit starts in the cinema.
+   */
+  @Volatile var plainSong = false
 
   /**
    * Where the player bar goes while the window shows just the film (see
@@ -103,9 +144,110 @@ class App(options: Options) {
    */
   @Volatile var plainBar: Board? = null
 
-  /** The boards a pointer can click: the menu, the player bar, and StormAmp's page and its strip. */
+  /**
+   * Where the player bar goes while the window shows the cinema without a headset: along the
+   * bottom of the view. The tray it sits on in a headset is below what a window shows, so on a
+   * monitor the bar was never seen. Null in a headset.
+   */
+  @Volatile var windowBar: Board? = null
+
+  // ---- Moving the menu and the player bar ----
+
+  /**
+   * The bars under the menu and the player bar that move them. In a headset a panel goes round the
+   * viewer, as in the headset versions ([PanelMove]).
+   */
+  private lateinit var bars: PanelBars
+  val grabBars
+    get() = bars.shown
+
+  /** True while the pointer is on one of those bars, or holds it. */
+  val onGrabBar
+    get() = bars.hovered != null || panelGrip != null
+
+  /** How far a panel has been slid on a monitor, in its own widths and heights. */
+  private class Slide(val key: String) {
+    @Volatile var across = 0f
+    @Volatile var up = 0f
+  }
+
+  /**
+   * On a monitor the panels lie flat against the view, and turning them about the viewer skews
+   * them. So without a headset they slide flat instead, across and up.
+   */
+  private val slides = arrayOf(Slide("menu_slide"), Slide("bar_slide"))
+  private val flat
+    get() = !headsetOn.value
+  private lateinit var settings: app.marqueevr.Store
+
+  /** A panel being slid, by the spot at [u], [v] on it that was taken hold of. */
+  private class PanelGrip(val index: Int, val u: Float, val v: Float)
+
+  private var panelGrip: PanelGrip? = null
+  private var panelHeld = false
+
+  /** [board] slid flat, across and up its own plane. */
+  private fun slid(board: Board, slide: Slide): Board {
+    if (slide.across == 0f && slide.up == 0f) return board
+    val centre = Vector3f(board.point(0.5f + slide.across, 0.5f - slide.up))
+    return Board(centre, board.width, board.height, board.tilt, board.yaw)
+  }
+
+  /** The menu (0) or the player bar (1) under a pointer, or null. */
+  private fun panelUnder(ray: Ray): Int? =
+      (0..1)
+          .mapNotNull { i -> boards[i].board?.hit(ray)?.takeIf { it.inside && (i == 0 || it.v >= 1 - barFilled) }?.let { i to it.distance } }
+          .minByOrNull { it.second }
+          ?.first
+
+  /**
+   * Moves the menu or the player bar along with the mouse on a monitor. The middle button takes
+   * hold anywhere on a panel, and the left one ([pulled]) of the bar under it. Returns whether a
+   * panel is being moved.
+   */
+  fun movePanel(ray: Ray, middle: Boolean, pulled: Boolean): Boolean {
+    bars.hovered = bars.at(ray)?.first
+    val held = middle || pulled
+    val started = held && !panelHeld
+    panelHeld = held
+    if (!held) {
+      panelGrip?.let { grip ->
+        val slide = slides[grip.index]
+        val place = "${slide.across},${slide.up}"
+        onUi { settings.set(slide.key, place) }
+      }
+      panelGrip = null
+      return false
+    }
+    if (started) {
+      val index = bars.hovered ?: if (middle) panelUnder(ray) else null
+      panelGrip = index?.let { i -> boards[i].board?.hit(ray)?.let { PanelGrip(i, it.u, it.v) } }
+    }
+    val grip = panelGrip ?: return false
+    // The spot that was taken hold of stays under the pointer.
+    val slide = slides[grip.index]
+    boards[grip.index].board?.hit(ray)?.let { hit ->
+      slide.across = (slide.across + hit.u - grip.u).coerceIn(-SLIDE_ACROSS, SLIDE_ACROSS)
+      slide.up = (slide.up - (hit.v - grip.v)).coerceIn(-SLIDE_DOWN, SLIDE_UP)
+    }
+    bars.hovered = grip.index
+    lastActivity = System.nanoTime()
+    return true
+  }
+
+  /** Puts the menu and the player bar back where they belong (the Home key). */
+  fun resetPanels() {
+    bars.move.reset()
+    for (slide in slides) {
+      slide.across = 0f
+      slide.up = 0f
+      onUi { settings.set(slide.key, null) }
+    }
+  }
+
+  /** The boards a pointer can click: the menu and the player bar. (A song on the big screen is only looked at.) */
   val pointable: List<SceneBoard>
-    get() = listOf(boards[0], boards[1], boards[4], boards[5])
+    get() = listOf(boards[0], boards[1])
 
   init {
     val panels =
@@ -113,6 +255,15 @@ class App(options: Options) {
           val api = options.account?.toHttpUrl()
           // One copy of the settings: two would each write back their own and lose the other's.
           val store = FileStore(options.data)
+          settings = store
+          bars = PanelBars(PanelMove(store::get) { key, value -> onUi { store.set(key, value) } })
+          for (slide in slides) {
+            val saved = store.get(slide.key)?.split(',')?.mapNotNull { it.toFloatOrNull() }
+            if (saved?.size == 2) {
+              slide.across = saved[0].coerceIn(-SLIDE_ACROSS, SLIDE_ACROSS)
+              slide.up = saved[1].coerceIn(-SLIDE_DOWN, SLIDE_UP)
+            }
+          }
           model =
               AppModel(
                   scope = scope,
@@ -138,49 +289,58 @@ class App(options: Options) {
                   model::plexAccountToken,
                   model::accountName,
                   { model.serverId },
-                  "Marquee VR on PC",
-              ) { address, cookie -> Chromium.cookie(address, cookie) }
+                  "StormLight on PC",
+              )
+          music = Music(scope, model, stormAmp)
           // Signing out of Plex takes the previous person's StormAmp sign-ins and room with it.
           model.onSignOut {
             stormAmp.disconnectAll()
             together.leave()
           }
-          // 16:10 at 1920 by 1200, laid out like a 1280 by 800 screen.
-          web = WebPanel(1920, 1200, 1.5, options.data)
-          web.onTyping = { stormAmpTyping.value = it }
-          web.onSignedOut = { onUi { stormAmp.state.value.showing?.let(stormAmp::signedOut) } }
           listOf(
               UiPanel(1280, 800, 1.5f, dispatcher) { Browse() },
               UiPanel(1056, 653, 1.5f, dispatcher) { Controls() },
               UiPanel(1280, 240, 1f, dispatcher) { Subtitles() },
-              UiPanel(560, 500, 1.5f, dispatcher) { DesktopUi(posters) { MouseHints() } },
-              UiPanel(1280, 420, 1.5f, dispatcher) { StormAmpStrip() },
+              // The big screen while a song plays, 16:10. Its bars move every frame, so it is drawn at 1280 by
+              // 800 rather than the menu's 1920 by 1200: under half the work for the UI thread each time.
+              UiPanel(1280, 800, 1f, dispatcher) { DesktopUi(posters) { MusicScreen(music) } },
           )
         }
     player.createRenderer()
-    boards = panels.take(4).map(::SceneBoard) + SceneBoard(web) + SceneBoard(panels[4])
+    // The menu, the player bar, the subtitles, the song on the big screen (MUSIC), and StormAmp's own
+    // visualisers there instead (WEB).
+    boards = panels.map(::SceneBoard) + SceneBoard(web)
+    web.onTitle = { title -> onUi { music.vizTitle(title) } }
+    web.onFailed = { onUi { music.vizFailed() } }
+    web.onConsole = { line -> if (line.startsWith(Music.VIZ_SAYS)) onUi { music.vizMessage(line) } }
+    // StormAmp's page is open only while it shows; put away, Chromium draws nothing and has no sign-in.
+    scope.launch {
+      combine(music.state, model.playing) { state, playing ->
+            state.visualiser == Visualiser.StormAmp && state.now != null && playing == null
+          }
+          .distinctUntilChanged()
+          .collectLatest { shown ->
+            if (!shown) return@collectLatest web.close()
+            while (true) {
+              // (opening again the page that is open does nothing; another StormAmp's replaces it)
+              val url = music.vizUrl
+              if (url == null) web.close()
+              else {
+                web.open(url, music.vizCookie?.second)
+                music.vizScript()?.let(web::run)
+              }
+              delay(500)
+            }
+          }
+    }
+    scope.launch { music.vizCommands.collect { web.run(it) } }
     scope.launch {
       while (true) {
+        // A panel that isn't showing draws nothing (see UiPanel.tick).
         panels.forEach(UiPanel::tick)
+        musicSearch = music.typing
         delay(12)
       }
-    }
-    // StormAmp's page opens with it, and closes (freeing Chromium's part) when it's put away; a film starting puts
-    // it away (its music keeps going until it's paused there).
-    scope.launch {
-      var reloads = 0
-      stormAmp.state.collect { state ->
-        val showing = state.showing
-        if (state.reloads != reloads) {
-          reloads = state.reloads
-          web.close()
-        }
-        if (showing != null) web.open("$showing/", showing) else web.close()
-        if (showing == null) stormAmpTyping.value = false
-      }
-    }
-    scope.launch {
-      model.playing.collect { if (it != null && stormAmp.state.value.showing != null) stormAmp.hide() }
     }
     scope.launch {
       combine(model.playing, model.cinema) { playing, cinema ->
@@ -215,6 +375,7 @@ class App(options: Options) {
     voice.set(listening = false, talking = false)
     runBlocking(dispatcher) {
       together.leave()
+      music.stop()
       model.closePlayer()
     }
     Thread.sleep(400) // Time to tell the server where the viewer stopped.
@@ -222,8 +383,8 @@ class App(options: Options) {
     // is cancelled, and whatever the UI thread is in the middle of finishes first.
     sound.close()
     scope.cancel()
-    runCatching { executor.submit(Runnable {}).get() }
     web.close()
+    runCatching { executor.submit(Runnable {}).get() }
     player.close()
     executor.shutdown()
   }
@@ -235,22 +396,8 @@ class App(options: Options) {
       DesktopUi(posters) {
         val state by model.browse.collectAsState()
         val places by environments.collectAsState()
-        BrowsePanel(model, places, together, sound, keyboard = true, stormAmp = stormAmp)
-      }
-
-  @Composable
-  private fun StormAmpStrip() =
-      DesktopUi(posters) {
-        val state by stormAmp.state.collectAsState()
-        val typing by stormAmpTyping.collectAsState()
-        StormAmpBar(
-            address = state.showing.orEmpty(),
-            typing = typing,
-            onBack = { stormAmp.hide() },
-            onHideKeys = { stormAmpTyping.value = false },
-            onType = web::type,
-            onErase = web::erase,
-        )
+        val headset by headsetOn.collectAsState()
+        BrowsePanel(model, places, together, sound, keyboard = true, stormAmp = stormAmp, music = music, steam = SteamAgain.action, plain = true, view = view.takeUnless { headset })
       }
 
   @Composable
@@ -258,7 +405,7 @@ class App(options: Options) {
       DesktopUi(posters) {
         val places by environments.collectAsState()
         val headset by headsetOn.collectAsState()
-        ControlsPanel(model, places, onSheet = { sheetOpen = it }, together = together, onFilled = { barFilled = it }, plain = !headset) {
+        ControlsPanel(model, places, onSheet = { sheetOpen = it }, together = together, onFilled = { barFilled = it }, plain = !headset, view = view.takeUnless { headset }) {
           showControls(false)
         }
       }
@@ -283,8 +430,11 @@ class App(options: Options) {
     }
   }
 
-  /** The card that lists the mouse and keyboard controls, while the window shows it. */
-  @Volatile var hints: Board? = null
+  /** Makes the card that lists the mouse and keyboard controls, to fit the window. */
+  val hintsCard = HintsCard(scope, dispatcher) { DesktopUi(posters, it) }
+
+  /** That card, while the window shows it. It isn't one of [boards]: it goes in front of them all. */
+  var hints: SceneBoard? = null
 
   // ---- Where the panels float ----
 
@@ -315,9 +465,10 @@ class App(options: Options) {
 
     val eye = stage.eye
     val (browse, controls, subtitles) = boards
-    val stormAmpShown = playing == null && stormAmp.state.value.showing != null
+    // The menu stays while a song plays: it is where the song is chosen and stopped.
+    val justSong = plainSong && songShown
     browse.board =
-        if (playing == null && !stormAmpShown) {
+        if (playing == null && !justSong && !menuHidden) {
           val cinema = model.cinema.value
           val place = CinemaLayout.panels(cinema)
           val at = CinemaLayout.turn(cinema, place.menu)
@@ -326,6 +477,7 @@ class App(options: Options) {
     // Below the screen and tilted up, like a tray, clear of the seat in front.
     controls.board =
         if (controlsVisible && plainBar != null) plainBar
+        else if (controlsVisible && windowBar != null) windowBar
         else if (controlsVisible) {
           val cinema = model.cinema.value
           val place = CinemaLayout.panels(cinema)
@@ -335,27 +487,34 @@ class App(options: Options) {
           val yaw = toRadians(yawDegrees)
           Board(Vector3f(eye).add(at.x, at.y, at.z), 0.8f * place.trayScale, 0.495f * place.trayScale, TILT - pitch, yaw)
         } else null
+    // Each where the viewer has moved it to.
+    if (flat) {
+      browse.board = browse.board?.let { slid(it, slides[0]) }
+      controls.board = controls.board?.let { slid(it, slides[1]) }
+      bars.under(0, browse.board)
+      // Just the film has the bar along the bottom edge, with no room under it.
+      bars.under(1, controls.board.takeIf { plainBar == null }, share = 0.12f)
+    } else {
+      browse.board = bars.place(0, browse.board, eye)
+      controls.board = bars.place(1, controls.board, eye)
+    }
     val separate = playing != null && playing.format != VideoFormat()
     subtitles.board =
         if (separate && player.subtitle.value.isNotBlank()) subtitleBoard(stage) else null
-    boards[3].board = hints
-    // StormAmp's page where the screen is, 16:10, and its strip just under it.
-    // The screen's frame and curtains fit the page while it shows (Stage.page).
-    stage.page = if (stormAmpShown) CinemaLayout.page(model.cinema.value) else null
-    if (stormAmpShown) {
-      val screen = CinemaLayout.page(model.cinema.value)
-      val tilt = -toRadians(screen.pitch)
-      val yaw = toRadians(screen.yaw)
-      boards[4].board = Board(Vector3f(screen.x, screen.y, screen.z), screen.width, screen.height, tilt, yaw)
-      val stripWidth = screen.width * 0.62f
-      val stripHeight = stripWidth * 420 / 1280
-      val below = CinemaLayout.turn(V3(0f, -(screen.height + stripHeight) / 2 - screen.height * 0.02f, 0f), screen.yaw, screen.pitch)
-      boards[5].board =
-          Board(Vector3f(screen.x + below.x, screen.y + below.y, screen.z + below.z), stripWidth, stripHeight, tilt, yaw)
-    } else {
-      boards[4].board = null
-      boards[5].board = null
-    }
+    hints?.let { it.panel.upload(it.picture) }
+    // A song's cover, name and bars where the screen is, 16:10, while one plays and no film does.
+    // The screen's frame and curtains fit it while it shows (Stage.page).
+    val musicShown = playing == null && music.onScreen
+    val screen = if (musicShown) CinemaLayout.page(model.cinema.value.let { if (justSong) app.marqueevr.cinema.PlainView.settings(it) else it }) else null
+    stage.page = screen
+    val song =
+        screen?.let {
+          Board(Vector3f(it.x, it.y, it.z), it.width, it.height, -toRadians(it.pitch), toRadians(it.yaw))
+        }
+    // StormAmp's own visualisers, when picked, are its page in the same place instead.
+    val page = musicShown && music.state.value.visualiser == Visualiser.StormAmp
+    boards[MUSIC].board = song.takeUnless { page }
+    boards[WEB].board = song.takeIf { page }
     for (item in boards) {
       item.panel.visible = item.board != null
       if (item.board != null) item.panel.upload(item.picture)
@@ -561,6 +720,7 @@ class App(options: Options) {
   /** Shows or hides the player bar, as a middle click does with the mouse. */
   fun togglePlayerBar() {
     if (model.playing.value != null) showControls(!controlsVisible)
+    else if (songShown) onUi { music.toggleMenu() }
   }
 
   /** Puts the player bar away, as a right click does with the mouse. */
@@ -588,21 +748,26 @@ class App(options: Options) {
     if (hideAim()) return
     if (model.playing.value != null) {
       if (controlsVisible) showControls(false)
-    } else if (stormAmp.state.value.showing != null) {
-      onUi { stormAmp.hide() }
     } else {
-      onUi { model.back() }
+      // A page back inside StormAmp's part of the menu, or else in the menu itself.
+      onUi { if (!music.back()) model.back() }
     }
   }
 
-  fun typeInStormAmp(text: String) = web.type(text)
-
-  fun eraseInStormAmp() = web.erase()
-
-  fun enterInStormAmp() = web.enter()
+  /** The keyboard's Esc: during a film it shows or hides the player bar, and otherwise goes back. */
+  fun escape() {
+    if (hideAim()) return
+    if (plainSong && songShown) {
+      plainSong = false
+      return
+    }
+    if (menuHidden) return onUi { music.showMenu() }
+    if (model.playing.value != null) showControls(!controlsVisible) else back()
+  }
 
   fun togglePlaying() {
     if (model.playing.value != null) onUi { model.togglePlaying() }
+    else if (songShown && !musicTyping) onUi { music.toggle() }
   }
 
   fun seek(ms: Long) {
@@ -668,6 +833,17 @@ class App(options: Options) {
     }
     target = found?.first
     if (found == null) {
+      // On the bar under a menu, which moves it: nothing behind that counts.
+      bars.at(ray)?.let { (_, distance) ->
+        seats.away()
+        aim = null
+        return distance
+      }
+      // A click away from an open Full screen menu only closes it, as with a Windows menu.
+      if (clicked && view.open) {
+        onUi { view.clickedAway() }
+        return null
+      }
       // With just the film showing there are no seats to pick.
       if (plainBar != null) {
         seats.away()
@@ -781,6 +957,13 @@ class App(options: Options) {
     val now = System.nanoTime()
     headset.pads = model.pads.value
     var scroll = 0f
+    // A trigger or grip that starts on the bar under the menu or the player bar moves that, and
+    // so does a grip that starts anywhere on them.
+    bars.hands(headset.input, seconds, gripped = ::panelUnder)
+    bars.hand?.let {
+      activeHand = headset.input.indexOf(it)
+      lastActivity = now
+    }
     // Only a grip that starts on the bar under the screen takes hold of the screen.
     val gripping = headset.input.find { it.grip && it.ray != null }
     if (gripping == null || !screenMoves) {
@@ -800,19 +983,24 @@ class App(options: Options) {
       if (hand.back && backSince[i] != 0L && now - backSince[i] > HOLD) {
         backSince[i] = 0L // Held, so releasing it does nothing more.
         headset.recentre()
+        resetPanels()
       }
       if (moving && hand === holding) return@forEachIndexed // Its stick resizes the screen.
       if (hand.mainPressed) wake()
       if (hand.pressed and PadAction.PlayPause.bit != 0) togglePlaying()
       if (hand.pressed and PadAction.SkipBack.bit != 0) seek(-10_000)
       if (hand.pressed and PadAction.SkipAhead.bit != 0) seek(30_000)
-      if (hand.pressed and PadAction.Recentre.bit != 0) headset.recentre()
+      if (hand.pressed and PadAction.Recentre.bit != 0) {
+        headset.recentre()
+        resetPanels()
+      }
       nudge(headset, i, hand, now)
       if (target != null && abs(hand.y) > 0.25f && abs(hand.y) > abs(hand.x)) scroll -= hand.y * seconds * 14
     }
     val preferred = headset.input[activeHand]
     val hand = if (preferred.ray != null) preferred else headset.input[1 - activeHand]
-    handle = if (moving) 2 else handleAim(hand.ray)
+    bars.hovered = hand.ray?.let { bars.at(it)?.first }
+    handle = if (moving) 2 else if (bars.hand != null) 0 else handleAim(hand.ray)
     val ray = hand.ray ?: return emptyList()
     val distance = point(ray, hand.select, scroll, wakes = false)
     // The beam always shows, so the viewer can see what they point at.
@@ -828,12 +1016,19 @@ class App(options: Options) {
     onUi { resumeOnFocus = false }
   }
 
+  /** Whether the viewer sees anything of the app: not with the window minimised, or the headset off. */
+  fun seen(yes: Boolean) {
+    web.seen = yes
+  }
+
   /** Pauses while the SteamVR menu is open or the headset is off. */
   fun updateFocus(state: Int) {
     val focused = state == XR_SESSION_STATE_FOCUSED
     if (focused == this.focused) return
     this.focused = focused
     onUi {
+      // A song stops too, and stays stopped until the viewer starts it again.
+      if (!focused) music.pause()
       if (!focused && model.playing.value?.playing == true) {
         resumeOnFocus = true
         model.setPlaying(false)
@@ -851,5 +1046,16 @@ class App(options: Options) {
     private const val MOUSE = 0
     private const val HOLD_AWAY = 0.45f
     private const val SPOT_SIZE = 0.16f
+
+    /** Which of [boards] is the song on the big screen. */
+    private const val MUSIC = 3
+
+    /** Which of [boards] is StormAmp's page of visualisers, in the same place. */
+    private const val WEB = 4
+
+    // How far a panel slides on a monitor, in its own widths and heights: never right out of reach.
+    private const val SLIDE_ACROSS = 1.5f
+    private const val SLIDE_DOWN = 1f
+    private const val SLIDE_UP = 4f
   }
 }

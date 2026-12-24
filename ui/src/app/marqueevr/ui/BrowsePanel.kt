@@ -72,6 +72,8 @@ import app.marqueevr.BrowseState
 import app.marqueevr.Route
 import app.marqueevr.SoundDevices
 import app.marqueevr.party.RoomMode
+import app.marqueevr.stormamp.Music
+import app.marqueevr.stormamp.MusicPage
 import app.marqueevr.stormamp.StormAmpLink
 import app.marqueevr.stormamp.StormAmpState
 import app.marqueevr.party.Together
@@ -97,13 +99,52 @@ fun BrowsePanel(
     keyboard: Boolean = false,
     /** StormAmp, the music player, on the big screen (where the platform can show it). */
     stormAmp: StormAmpLink? = null,
+    /** StormAmp's library and player in the menu, once a StormAmp is connected. */
+    music: Music? = null,
+    /** On a PC with Steam: puts the app back in Steam's library, and says whether that could start. */
+    steam: (() -> Boolean)? = null,
+    /** On a PC: Settings offers just the film, full screen on the monitor with no cinema. */
+    plain: Boolean = false,
+    /** On a PC's monitor: the menu of full screen cinema, full screen film and a window. */
+    view: ViewSwitch? = null,
 ) {
   val state by model.browse.collectAsState()
   FollowMenuColour(model)
   // The menu colour or sound page, over whatever page was open; going anywhere closes it.
   var side by remember { mutableStateOf<SidePage?>(null) }
   LaunchedEffect(state.route) { side = null }
-  BoxWithConstraints(Modifier.fillMaxSize().clip(PanelShape).background(Palette.Background)) {
+  // The page the Cinema page was opened over, to go back to once a place is picked.
+  var before by remember { mutableStateOf<SidePage?>(null) }
+  val open: (SidePage) -> Unit = { page ->
+    if (page == SidePage.Cinema) {
+      if (side == SidePage.Cinema) side = before
+      else {
+        before = side
+        side = page
+      }
+    } else side = if (side == page) null else page
+  }
+  // StormAmp's page of connections, over its library, while the viewer asks for it or none is connected.
+  var connection by remember { mutableStateOf(false) }
+  val songs = music?.state?.collectAsState()?.value
+  // Songs play only while the viewer is in StormAmp's part of the menu, or picks a place over it.
+  LaunchedEffect(side) {
+    if (side != SidePage.StormAmp && !(side == SidePage.Cinema && before == SidePage.StormAmp)) music?.leave()
+  }
+  // The Full screen menu in the sidebar closes at a click anywhere else, on the menu or off it.
+  var views by remember { mutableStateOf(false) }
+  val viewMenu = remember { MenuBounds() }
+  val away = view?.away?.collectAsState()?.value
+  // So does the Cinema page of places, at a click out in the cinema.
+  LaunchedEffect(away) {
+    views = false
+    if (side == SidePage.Cinema) side = before
+  }
+  androidx.compose.runtime.SideEffect { view?.menuOpen = views || side == SidePage.Cinema }
+  androidx.compose.runtime.DisposableEffect(view) { onDispose { view?.menuOpen = false } }
+  BoxWithConstraints(
+      Modifier.fillMaxSize().clip(PanelShape).background(Palette.Background).closesMenu(views, viewMenu) { views = false }
+  ) {
     val narrow = maxWidth < 600.dp
     val compact = narrow || maxHeight < 480.dp
     CompositionLocalProvider(LocalCompact provides compact, LocalNarrow provides narrow) {
@@ -115,13 +156,22 @@ fun BrowsePanel(
           val pages: @Composable (Modifier) -> Unit = { modifier ->
             Column(modifier) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
-              if (side == SidePage.Settings) SettingsPage(state, model, sound != null) { side = it }
+              if (side == SidePage.Settings) SettingsPage(state, model, sound != null, steam, plain) { side = it }
               else if (side == SidePage.Colours) MenuColourPage(model) { side = SidePage.Settings }
               else if (side == SidePage.Sound && sound != null) SoundPage(sound)
               else if (side == SidePage.Libraries) LibrariesPage(state, model)
               else if (side == SidePage.PlayerBar) PlayerBarPage(model)
               else if (side == SidePage.Buttons) ButtonsPage(model)
-              else if (side == SidePage.StormAmp && stormAmp != null) StormAmpPage(stormAmp)
+              else if (side == SidePage.Cinema && environments.isNotEmpty()) {
+                // On a PC, a click on the page beside the places closes it, as with a Windows menu.
+                Box(Modifier.fillMaxSize().clickBeside(view != null) { side = before }) {
+                  CinemaPage(model, environments) { side = before }
+                }
+              }
+              else if (side == SidePage.StormAmp && stormAmp != null) {
+                if (music != null && songs?.connected == true && !connection) MusicSection(music, onFull = view?.let { { it.pick(ViewMode.FilmFull) } }) { connection = true }
+                else StormAmpPage(stormAmp, music?.takeIf { songs?.connected == true }) { connection = false }
+              }
               else when (route) {
                 is Route.Together -> if (together != null) TogetherPage(together)
                 is Route.Library -> LibraryGrid(route, state, model)
@@ -136,19 +186,20 @@ fun BrowsePanel(
             if (keyboard && side == SidePage.StormAmp && stormAmp != null) {
               val link by stormAmp.state.collectAsState()
               if (link.step == StormAmpState.Step.Found) VrKeyboard(stormAmp::type) { stormAmp.erase() }
+              else if (music != null && songs?.connected == true && !connection && songs.page == MusicPage.Search) {
+                VrKeyboard(music::type) { music.erase() }
+              }
             }
             }
           }
           if (compact) {
             Column(Modifier.fillMaxSize()) {
-              TopStrip(state, model, together != null, side, { side = null }) { side = if (side == it) null else it }
+              TopStrip(state, model, environments.isNotEmpty(), together != null, side, { side = null }, open)
               pages(Modifier.weight(1f).fillMaxWidth())
             }
           } else {
             Row(Modifier.fillMaxSize()) {
-              Sidebar(state, model, environments, together != null, stormAmp, side, { side = null }) {
-                side = if (side == it) null else it
-              }
+              Sidebar(state, model, environments.isNotEmpty(), together != null, stormAmp, view, views, viewMenu, { views = it }, side, { side = null }, open)
               pages(Modifier.weight(1f).fillMaxHeight())
             }
           }
@@ -171,10 +222,10 @@ private fun TypingKeys(state: BrowseState, model: AppModel, together: Together?)
 }
 
 /** Pages of the app's own, opened from the sidebar over the Plex pages. */
-internal enum class SidePage { Settings, Sound, Colours, Libraries, StormAmp, PlayerBar, Buttons }
+internal enum class SidePage { Settings, Sound, Colours, Libraries, StormAmp, PlayerBar, Buttons, Cinema }
 
 /** The pages reached through Settings, which stays lit in the sidebar while one of them is open. */
-private val SettingsPages = SidePage.entries.toSet() - SidePage.StormAmp
+private val SettingsPages = SidePage.entries.toSet() - SidePage.StormAmp - SidePage.Cinema
 
 
 // ---- Signing in ----
@@ -269,26 +320,33 @@ private fun Centered(content: @Composable () -> Unit) {
 
 /**
  * What there is to watch, first: Home, Search and the server's libraries, which always keep room for themselves
- * (the list scrolls). The app's own settings are one row at the bottom.
+ * (the list scrolls): nothing else is ever shown in their place. The Cinema row, named after the current place,
+ * opens the places as a page beside the sidebar. The app's own settings are one row at the bottom.
  */
 @Composable
 private fun Sidebar(
     state: BrowseState,
     model: AppModel,
-    environments: List<Environment>,
+    places: Boolean,
     together: Boolean,
     stormAmp: StormAmpLink?,
+    view: ViewSwitch?,
+    views: Boolean,
+    viewMenu: MenuBounds,
+    onViews: (Boolean) -> Unit,
     side: SidePage?,
     onLeave: () -> Unit,
     onSide: (SidePage) -> Unit,
 ) {
   val covered = side != null
-  // The places open in the libraries' room, until one is picked or the row is pressed again. The same in every
-  // version of the app, whatever the size of its menu.
-  var places by remember { mutableStateOf(false) }
   val cinema by model.cinema.collectAsState()
   Column(
-      Modifier.width(236.dp).fillMaxHeight().background(Palette.Raised).padding(16.dp),
+      Modifier.width(236.dp)
+          .fillMaxHeight()
+          .background(Palette.Raised)
+          // A click on the sidebar beside its rows closes the Cinema page too.
+          .clickBeside(view != null && side == SidePage.Cinema) { onSide(SidePage.Cinema) }
+          .padding(16.dp),
       verticalArrangement = Arrangement.spacedBy(4.dp),
   ) {
     BrandLogo(36.dp, Modifier.padding(start = 8.dp, top = 8.dp, bottom = 16.dp))
@@ -300,8 +358,7 @@ private fun Sidebar(
         Modifier.weight(1f).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-      if (places) PlaceGrid(model, environments) { places = false }
-      else state.sections.forEach { section ->
+      state.sections.forEach { section ->
         SidebarRow(
             section.title,
             libraryIcon(section.type),
@@ -321,22 +378,33 @@ private fun Sidebar(
     if (stormAmp != null) {
       SidebarRow("StormAmp", Icons.Default.LibraryMusic, side == SidePage.StormAmp) {
         if (side != SidePage.StormAmp) onSide(SidePage.StormAmp)
-        stormAmp.open()
+        stormAmp.refresh()
+        if (stormAmp.state.value.connections.isEmpty() && stormAmp.state.value.step == StormAmpState.Step.Idle) stormAmp.find()
       }
     }
-    SidebarRow(cinema.environment.label, Icons.Default.Chair, places) { places = !places }
+    if (places) {
+      SidebarRow(cinema.environment.label, Icons.Default.Chair, side == SidePage.Cinema) { onSide(SidePage.Cinema) }
+    }
+    if (view != null) {
+      Column(Modifier.menuPart(viewMenu, 0), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (views) ViewOptions(view, compact = true) { onViews(false) }
+        SidebarRow("Full screen", ViewMenuIcon, views) { onViews(!views) }
+      }
+    }
     SidebarRow("Settings", Icons.Default.Settings, side in SettingsPages) { onSide(SidePage.Settings) }
   }
 }
 
 /**
  * The sidebar for a phone's screen: Home, Search, the libraries, Watch together and Settings in one row along the
- * top, which scrolls sideways. Places and StormAmp need the cinema, which a phone doesn't show.
+ * top, which scrolls sideways. StormAmp needs the cinema, which a phone doesn't show, and so do the places: their
+ * pill only shows where there are any.
  */
 @Composable
 private fun TopStrip(
     state: BrowseState,
     model: AppModel,
+    places: Boolean,
     together: Boolean,
     side: SidePage?,
     onLeave: () -> Unit,
@@ -344,6 +412,7 @@ private fun TopStrip(
 ) {
   val covered = side != null
   val route = state.route
+  val cinema by model.cinema.collectAsState()
   Row(
       Modifier.fillMaxWidth()
           .background(Palette.Raised)
@@ -373,6 +442,11 @@ private fun TopStrip(
         model.openTogether()
       }
     }
+    if (places) {
+      Pill(cinema.environment.label, icon = Icons.Default.Chair, selected = side == SidePage.Cinema) {
+        onSide(SidePage.Cinema)
+      }
+    }
     Pill("Settings", icon = Icons.Default.Settings, selected = side in SettingsPages) { onSide(SidePage.Settings) }
   }
 }
@@ -392,41 +466,6 @@ private fun SidebarRow(text: String, icon: ImageVector, selected: Boolean, onCli
   ) {
     Icon(icon, null, Modifier.size(22.dp), tint = color)
     Label(text, size = 17, color = color, weight = FontWeight.Medium)
-  }
-}
-
-/** Switches the surroundings, including the see-through view of the real room. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun PlaceGrid(model: AppModel, environments: List<Environment>, onPick: () -> Unit) {
-  val cinema by model.cinema.collectAsState()
-  FlowRow(
-      Modifier.padding(top = 4.dp),
-      horizontalArrangement = Arrangement.spacedBy(6.dp),
-      verticalArrangement = Arrangement.spacedBy(5.dp),
-      maxItemsInEachRow = 2,
-  ) {
-    environments.forEach { environment ->
-      val selected = environment == cinema.environment
-      Box(
-          Modifier.weight(1f)
-              .clip(CardShape)
-              .background(if (selected) Palette.Bulb else Palette.Raised2)
-              .clickable {
-                model.setCinema(cinema.copy(environment = environment))
-                onPick()
-              }
-              .heightIn(min = 38.dp),
-          contentAlignment = Alignment.Center,
-      ) {
-        Label(
-            environment.label,
-            size = 15,
-            color = if (selected) Palette.OnBulb else Palette.Text,
-            weight = FontWeight.Medium,
-        )
-      }
-    }
   }
 }
 

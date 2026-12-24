@@ -63,10 +63,9 @@ class StormAmpLinkTest {
     val sentB = mutableListOf<String>()
     val a = fakeStormAmp("plexA", sentA)
     val b = fakeStormAmp("plexB", sentB)
-    val cookies = mutableListOf<Pair<String, String?>>()
     val store = MemoryStore()
     var plexOpen = "plexA"
-    fun link() = StormAmpLink(this, store, { "plex-token" }, { "Sam" }, { plexOpen }, "Marquee VR on PC") { ad, c -> cookies += ad to c }
+    fun link() = StormAmpLink(this, store, { "plex-token" }, { "Sam" }, { plexOpen }, "Marquee VR on PC")
     val link = link()
 
     // StormAmp A: asked first, nothing sent before yes, and Not now sends nothing.
@@ -77,15 +76,13 @@ class StormAmpLinkTest {
     link.typeAndAsk(a.url())
     link.connect()
     val one = link.connected(a.url())
-    assertEquals(a.url(), one.showing)
+    assertEquals(a.url(), link.api()?.address)
     assertEquals(true, one.connections.single().samePlex)
     assertTrue(sentA.single().contains("\"token\":\"plex-token\"") && sentA.single().endsWith("X-PPE=1"))
     val id = Regex("\"deviceId\":\"([\\w-]{8,64})\"").find(sentA.single())?.groupValues?.get(1)
     assertTrue(sentA.single(), id != null)
-    assertEquals(a.url() to "ppe_session=plexA-cookie; Path=/; HttpOnly", cookies.last())
 
     // StormAmp B: asked again, its own question; A's sign-in is kept.
-    link.hide()
     link.typeAndAsk(b.url())
     link.connect()
     val two = link.connected(b.url())
@@ -98,25 +95,19 @@ class StormAmpLinkTest {
     // Next time (kept between visits): the StormAmp item opens the one for the Plex server open, sending nothing.
     val again = link()
     assertEquals(2, again.state.value.connections.size)
-    again.open()
-    assertEquals(a.url(), again.state.value.showing)
-    again.hide()
+    assertEquals(a.url(), again.api()?.address)
     plexOpen = "plexB"
-    again.open()
-    assertEquals(b.url(), again.state.value.showing)
+    assertEquals(b.url(), again.api()?.address)
     assertEquals(1, sentA.size)
     assertEquals(1, sentB.size)
 
     // Another Plex server, with no StormAmp of its own: the list, not one of the others.
-    again.hide()
     plexOpen = "plexC"
-    again.open()
-    assertNull(again.state.value.showing)
+    assertNull(again.api())
 
     // Disconnecting one leaves the other.
     again.disconnect(a.url())
     assertEquals(listOf(b.url()), again.state.value.connections.map { it.address })
-    assertEquals(a.url() to null, cookies.last())
     assertEquals(listOf(b.url()), link().state.value.connections.map { it.address })
     a.stop(0)
     b.stop(0)
@@ -127,11 +118,11 @@ class StormAmpLinkTest {
     val store = MemoryStore()
     store.set("stormamp_address", "http://192.168.1.10:8765")
     store.set("stormamp_cookie", "ppe_session=old")
-    val link = StormAmpLink(this, store, { null }, { null }, { "plexA" }, "Marquee VR on Quest") { _, _ -> }
+    val link = StormAmpLink(this, store, { null }, { null }, { "plexA" }, "Marquee VR on Quest")
     assertEquals(listOf("http://192.168.1.10:8765"), link.state.value.connections.map { it.address })
     assertNull(store.get("stormamp_cookie"))
-    link.open() // (its Plex server isn't known: it's the only one, so it opens)
-    assertEquals("http://192.168.1.10:8765", link.state.value.showing)
+    // (its Plex server isn't known: it's the only one, so it is the one to play from)
+    assertEquals("http://192.168.1.10:8765", link.api()?.address)
   }
 
   @Test
@@ -187,7 +178,7 @@ class StormAmpLinkTest {
       ex.sendResponseHeaders(200, body.size.toLong())
       ex.responseBody.use { it.write(body) }
     }
-    val link = StormAmpLink(this, MemoryStore(), { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC") { _, _ -> }
+    val link = StormAmpLink(this, MemoryStore(), { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC")
     link.typeAndAsk(odd.url())
     assertEquals("StormAmp didn't send a sign-in.", link.connectFails().error)
     assertEquals(1, signIns)
@@ -204,7 +195,7 @@ class StormAmpLinkTest {
       ex.sendResponseHeaders(307, -1)
       ex.close()
     }
-    val link = StormAmpLink(this, MemoryStore(), { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC") { _, _ -> }
+    val link = StormAmpLink(this, MemoryStore(), { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC")
     link.typeAndAsk(odd.url())
     assertEquals("StormAmp said no (307).", link.connectFails().error)
     assertTrue("the Plex sign-in went nowhere else", sent.isEmpty())
@@ -222,7 +213,7 @@ class StormAmpLinkTest {
         // (the reader hung up, as it should)
       }
     }
-    val link = StormAmpLink(this, MemoryStore(), { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC") { _, _ -> }
+    val link = StormAmpLink(this, MemoryStore(), { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC")
     link.typeAndAsk(odd.url())
     assertEquals("StormAmp sent more than StormLight expected.", link.connectFails().error)
     odd.stop(0)
@@ -232,10 +223,9 @@ class StormAmpLinkTest {
   fun signingOutOfThemAllForgetsWhatWasFound() = runBlocking {
     val sent = mutableListOf<String>()
     val a = fakeStormAmp("plexA", sent)
-    val cookies = mutableListOf<Pair<String, String?>>()
     val store = MemoryStore()
     store.set("stormamp_found", "${a.url()} http://192.168.1.77:8765")
-    val link = StormAmpLink(this, store, { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC") { ad, c -> cookies += ad to c }
+    val link = StormAmpLink(this, store, { "plex-token" }, { "Sam" }, { "plexA" }, "Marquee VR on PC")
     link.typeAndAsk(a.url())
     assertNull("found where it was asked: nothing more to say", link.state.value.via)
     link.connect()
@@ -243,8 +233,7 @@ class StormAmpLinkTest {
     link.disconnectAll()
     val after = link.state.value
     assertTrue(after.connections.isEmpty())
-    assertNull(after.showing)
-    assertEquals(a.url() to null, cookies.last())
+    assertNull(link.api())
     assertNull(store.get("stormamp_found"))
     assertNull(store.get("stormamp_links"))
     a.stop(0)
@@ -255,15 +244,11 @@ class StormAmpLinkTest {
   fun signsInToARealStormAmp() = runBlocking {
     val url = System.getenv("STORMAMP_URL")
     assumeTrue(url != null)
-    val cookies = mutableListOf<Pair<String, String?>>()
-    val link = StormAmpLink(this, MemoryStore(), { "plex-account-token" }, { "Test Friend" }, { "mid" }, "Marquee VR on Quest") { a, c ->
-      cookies += a to c
-    }
+    val link = StormAmpLink(this, MemoryStore(), { "plex-account-token" }, { "Test Friend" }, { "mid" }, "Marquee VR on Quest")
     link.typeAndAsk(url!!)
     link.connect()
     val done = withTimeout(8000) { link.state.first { it.connections.isNotEmpty() || it.error != null } }
     assertEquals(done.error, 1, done.connections.size)
     assertEquals("knows StormAmp's Plex server", true, done.connections.single().samePlex)
-    assertTrue(cookies.last().second!!.startsWith("ppe_session="))
   }
 }

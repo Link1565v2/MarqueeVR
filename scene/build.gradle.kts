@@ -17,4 +17,5 @@ sourceSets["main"].resources.srcDir("../quest/src/shaders")
 dependencies {
   api(project(":core"))
   api(libs.joml)
+  testImplementation(libs.junit)
 }

@@ -29,7 +29,10 @@ namespace {
 struct Eye {
   XrSwapchain chain = XR_NULL_HANDLE;
   std::vector<GLuint> framebuffers;
+  std::vector<GLuint> textures;
   GLuint depth = 0;
+  // Which of its images is being drawn.
+  uint32_t index = 0;
   int width = 0;
   int height = 0;
 };
@@ -66,6 +69,7 @@ struct Film {
   XrSwapchain chain = XR_NULL_HANDLE;
   std::vector<GLuint> textures;
   std::vector<GLuint> framebuffers;
+  uint32_t index = 0;
   int width = 0;
   int height = 0;
   int levels = 1;
@@ -94,6 +98,9 @@ struct State {
   EGLSurface surface = EGL_NO_SURFACE;
 
   Eye eyes[2];
+  // Both eyes drawn at once, as two layers of eyes[0]'s images (multiview). [depths] is their depth.
+  bool multiview = false;
+  GLuint depths = 0;
   Hand hands[2];
   XrActionSet actions = XR_NULL_HANDLE;
   XrAction aim = XR_NULL_HANDLE, stick = XR_NULL_HANDLE;
@@ -127,6 +134,7 @@ State xr;
 
 PFNGLFRAMEBUFFERTEXTURE2DMULTISAMPLEEXTPROC framebufferTextureMultisample = nullptr;
 PFNGLRENDERBUFFERSTORAGEMULTISAMPLEEXTPROC renderbufferStorageMultisample = nullptr;
+PFNGLFRAMEBUFFERTEXTUREMULTISAMPLEMULTIVIEWOVRPROC framebufferTextureMultiview = nullptr;
 
 bool failed(XrResult result, const char* what) {
   if (XR_SUCCEEDED(result)) return false;
@@ -274,6 +282,10 @@ bool createContext() {
         eglGetProcAddress("glRenderbufferStorageMultisampleEXT"));
     xr.multisampled = framebufferTextureMultisample && renderbufferStorageMultisample;
   }
+  if (extensions && strstr(extensions, "GL_OVR_multiview2") &&
+      strstr(extensions, "GL_OVR_multiview_multisampled_render_to_texture"))
+    framebufferTextureMultiview = reinterpret_cast<PFNGLFRAMEBUFFERTEXTUREMULTISAMPLEMULTIVIEWOVRPROC>(
+        eglGetProcAddress("glFramebufferTextureMultisampleMultiviewOVR"));
   LOG("GL %s, %s, multisampled eyes: %d", glGetString(GL_VERSION), glGetString(GL_RENDERER), xr.multisampled);
   return true;
 }
@@ -302,6 +314,133 @@ bool createSession() {
   return !failed(xrCreateReferenceSpace(xr.session, &space, &xr.head), "track the headset");
 }
 
+template <typename F>
+F function(const char* name) {
+  F found = nullptr;
+  xrGetInstanceProcAddr(xr.instance, name, reinterpret_cast<PFN_xrVoidFunction*>(&found));
+  return found;
+}
+
+// The eyes keep full detail to their edges: with less of it there (XR_FB_foveation), thin gold trim shimmers more.
+
+// Makes the images of an eye, or with [layers] 2 of both.
+bool createImages(Eye& eye, int layers) {
+  XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+  info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+  info.format = GL_SRGB8_ALPHA8;
+  info.sampleCount = 1;
+  info.width = eye.width;
+  info.height = eye.height;
+  info.faceCount = 1;
+  info.arraySize = layers;
+  info.mipCount = 1;
+  XrResult made = xrCreateSwapchain(xr.session, &info, &eye.chain);
+  if (failed(made, "create the display images")) {
+    eye.chain = XR_NULL_HANDLE;
+    return false;
+  }
+  uint32_t images = 0;
+  if (failed(xrEnumerateSwapchainImages(eye.chain, 0, &images, nullptr), "list the display images")) return false;
+  std::vector<XrSwapchainImageOpenGLESKHR> list(images, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+  if (images == 0 || failed(xrEnumerateSwapchainImages(eye.chain, images, &images,
+                                                       reinterpret_cast<XrSwapchainImageBaseHeader*>(list.data())),
+                            "list the display images")) {
+    if (xr.error.empty()) xr.error = "The headset gave no display images.";
+    return false;
+  }
+  for (uint32_t i = 0; i < images; i++) eye.textures.push_back(list[i].image);
+  eye.framebuffers.resize(images);
+  glGenFramebuffers(static_cast<GLsizei>(images), eye.framebuffers.data());
+  return true;
+}
+
+void dropEyes() {
+  for (auto& eye : xr.eyes) {
+    if (!eye.framebuffers.empty())
+      glDeleteFramebuffers(static_cast<GLsizei>(eye.framebuffers.size()), eye.framebuffers.data());
+    if (eye.depth) glDeleteRenderbuffers(1, &eye.depth);
+    if (eye.chain != XR_NULL_HANDLE) xrDestroySwapchain(eye.chain);
+    Eye empty;
+    empty.width = eye.width;
+    empty.height = eye.height;
+    eye = empty;
+  }
+  if (xr.depths) glDeleteTextures(1, &xr.depths);
+  xr.depths = 0;
+  xr.multiview = false;
+}
+
+// One set of images with a layer for each eye, drawn in one go. False where the headset can't: each
+// eye then gets images of its own.
+bool createBoth() {
+  Eye& eye = xr.eyes[0];
+  if (!framebufferTextureMultiview || eye.width != xr.eyes[1].width || eye.height != xr.eyes[1].height) return false;
+  bool complete = createImages(eye, 2);
+  if (complete) {
+    glGenTextures(1, &xr.depths);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, xr.depths);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_DEPTH_COMPONENT24, eye.width, eye.height, 2);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    for (size_t i = 0; i < eye.framebuffers.size() && complete; i++) {
+      glBindFramebuffer(GL_FRAMEBUFFER, eye.framebuffers[i]);
+      framebufferTextureMultiview(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, eye.textures[i], 0, 4, 0, 2);
+      framebufferTextureMultiview(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, xr.depths, 0, 4, 0, 2);
+      complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    while (glGetError() != GL_NO_ERROR) {
+    }
+  }
+  if (!complete) {
+    LOG("Both eyes at once was refused; drawing them one by one.");
+    dropEyes();
+    xr.error.clear();
+    return false;
+  }
+  xr.multiview = true;
+  return true;
+}
+
+// Images for each eye by itself.
+bool createEach() {
+  for (int e = 0; e < 2; e++) {
+    Eye& eye = xr.eyes[e];
+    if (!createImages(eye, 1)) return false;
+    const size_t images = eye.framebuffers.size();
+    // One depth buffer per eye. With the extension, the 4x smoothing happens on the chip and
+    // never has to be copied out, which matters on a phone-class graphics chip.
+    glGenRenderbuffers(1, &eye.depth);
+    // With smoothing first; a headset whose display images won't take it gets them plain instead.
+    for (int attempt = 0; attempt < 2; attempt++) {
+      glBindRenderbuffer(GL_RENDERBUFFER, eye.depth);
+      if (xr.multisampled) renderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_DEPTH_COMPONENT24, eye.width, eye.height);
+      else glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, eye.width, eye.height);
+      bool complete = true;
+      for (size_t i = 0; i < images && complete; i++) {
+        glBindFramebuffer(GL_FRAMEBUFFER, eye.framebuffers[i]);
+        if (xr.multisampled)
+          framebufferTextureMultisample(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, eye.textures[i], 0, 4);
+        else
+          glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, eye.textures[i], 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, eye.depth);
+        complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+      }
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      while (glGetError() != GL_NO_ERROR) {
+      }
+      if (complete) break;
+      // Both eyes are made the same way, so only the first can find this out.
+      if (!xr.multisampled || e != 0) {
+        xr.error = "The display images could not be drawn into.";
+        return false;
+      }
+      LOG("Smoothed display images were refused; using plain ones.");
+      xr.multisampled = false;
+    }
+  }
+  return true;
+}
+
 bool createEyes() {
   uint32_t count = 0;
   XrViewConfigurationView views[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
@@ -323,65 +462,10 @@ bool createEyes() {
     return false;
   }
   for (int e = 0; e < 2; e++) {
-    Eye& eye = xr.eyes[e];
-    eye.width = static_cast<int>(views[e].recommendedImageRectWidth);
-    eye.height = static_cast<int>(views[e].recommendedImageRectHeight);
-    XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-    info.format = GL_SRGB8_ALPHA8;
-    info.sampleCount = 1;
-    info.width = eye.width;
-    info.height = eye.height;
-    info.faceCount = 1;
-    info.arraySize = 1;
-    info.mipCount = 1;
-    if (failed(xrCreateSwapchain(xr.session, &info, &eye.chain), "create the display images")) return false;
-    uint32_t images = 0;
-    if (failed(xrEnumerateSwapchainImages(eye.chain, 0, &images, nullptr), "list the display images")) return false;
-    std::vector<XrSwapchainImageOpenGLESKHR> list(images, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
-    if (images == 0 ||
-        failed(xrEnumerateSwapchainImages(eye.chain, images, &images,
-                                          reinterpret_cast<XrSwapchainImageBaseHeader*>(list.data())),
-               "list the display images")) {
-      if (xr.error.empty()) xr.error = "The headset gave no display images.";
-      return false;
-    }
-    list.resize(images);
-
-    // One depth buffer per eye. With the extension, the 4x smoothing happens on the chip and
-    // never has to be copied out, which matters on a phone-class graphics chip.
-    glGenRenderbuffers(1, &eye.depth);
-    eye.framebuffers.resize(images);
-    glGenFramebuffers(static_cast<GLsizei>(images), eye.framebuffers.data());
-    // With smoothing first; a headset whose display images won't take it gets them plain instead.
-    for (int attempt = 0; attempt < 2; attempt++) {
-      glBindRenderbuffer(GL_RENDERBUFFER, eye.depth);
-      if (xr.multisampled) renderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_DEPTH_COMPONENT24, eye.width, eye.height);
-      else glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, eye.width, eye.height);
-      bool complete = true;
-      for (uint32_t i = 0; i < images && complete; i++) {
-        glBindFramebuffer(GL_FRAMEBUFFER, eye.framebuffers[i]);
-        if (xr.multisampled)
-          framebufferTextureMultisample(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, list[i].image, 0, 4);
-        else
-          glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, list[i].image, 0);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, eye.depth);
-        complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-      }
-      glBindFramebuffer(GL_FRAMEBUFFER, 0);
-      while (glGetError() != GL_NO_ERROR) {
-      }
-      if (complete) break;
-      // Both eyes are made the same way, so only the first can find this out.
-      if (!xr.multisampled || e != 0) {
-        xr.error = "The display images could not be drawn into.";
-        return false;
-      }
-      LOG("Smoothed display images were refused; using plain ones.");
-      xr.multisampled = false;
-    }
+    xr.eyes[e].width = static_cast<int>(views[e].recommendedImageRectWidth);
+    xr.eyes[e].height = static_cast<int>(views[e].recommendedImageRectHeight);
   }
-  return true;
+  return createBoth() || createEach();
 }
 
 XrAction action(const char* id, const char* label, XrActionType type) {
@@ -490,13 +574,6 @@ bool createActions() {
     if (failed(xrCreateActionSpace(xr.session, &space, &hand.aim), "track the controllers")) return false;
   }
   return true;
-}
-
-template <typename F>
-F function(const char* name) {
-  F found = nullptr;
-  xrGetInstanceProcAddr(xr.instance, name, reinterpret_cast<PFN_xrVoidFunction*>(&found));
-  return found;
 }
 
 // Three refreshes for every frame of a 24 fps film, and the speed to keep that up through one.
@@ -835,16 +912,17 @@ JNIEXPORT jstring JNICALL Java_app_marqueevr_xr_XrNative_create(JNIEnv* env, jcl
   bool ok = initLoader(env, xr.activity) && createInstance(env, xr.activity) && findSystem() && createContext() &&
             createSession() && createEyes() && createActions();
   if (ok) {
-    LOG("Headset %s, passthrough %d, eyes %dx%d", xr.name.c_str(), xr.passthrough, xr.eyes[0].width, xr.eyes[0].height);
+    LOG("Headset %s, passthrough %d, eyes %dx%d, both at once %d", xr.name.c_str(), xr.passthrough, xr.eyes[0].width,
+        xr.eyes[0].height, xr.multiview);
     return nullptr;
   }
   return env->NewStringUTF(xr.error.empty() ? "The VR system could not start." : xr.error.c_str());
 }
 
 JNIEXPORT jintArray JNICALL Java_app_marqueevr_xr_XrNative_info(JNIEnv* env, jclass) {
-  jint values[5] = {xr.eyes[0].width, xr.eyes[0].height, xr.passthrough, xr.multisampled, xr.film.cylinders};
-  jintArray result = env->NewIntArray(5);
-  env->SetIntArrayRegion(result, 0, 5, values);
+  jint values[6] = {xr.eyes[0].width, xr.eyes[0].height, xr.passthrough, xr.multisampled, xr.film.cylinders, xr.multiview};
+  jintArray result = env->NewIntArray(6);
+  env->SetIntArrayRegion(result, 0, 6, values);
   return result;
 }
 
@@ -954,7 +1032,28 @@ JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_beginFrame(JNIEnv* env
   return true;
 }
 
-// Gets the next picture of an eye and returns the framebuffer that draws into it.
+// Images for each eye by itself, for when the drawing programs won't do both at once. Before the first frame.
+JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_separateEyes(JNIEnv*, jclass) {
+  dropEyes();
+  return createEach();
+}
+
+// For the developer capture: makes the picture being drawn for the left eye the one glReadPixels reads.
+JNIEXPORT void JNICALL Java_app_marqueevr_xr_XrNative_readLeft(JNIEnv*, jclass, jboolean on) {
+  static GLuint reader = 0;
+  Eye& eye = xr.eyes[0];
+  if (!xr.multiview || eye.index >= eye.textures.size()) return;
+  if (on) {
+    glGenFramebuffers(1, &reader);
+    glBindFramebuffer(GL_FRAMEBUFFER, reader);
+    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, eye.textures[eye.index], 0, 0);
+  } else {
+    glBindFramebuffer(GL_FRAMEBUFFER, eye.framebuffers[eye.index]);
+    glDeleteFramebuffers(1, &reader);
+  }
+}
+
+// Gets the next picture of an eye (or of both, as eye 0) and returns the framebuffer that draws into it.
 JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_acquire(JNIEnv*, jclass, jint e) {
   if (e < 0 || e > 1) return -1;
   Eye& eye = xr.eyes[e];
@@ -970,6 +1069,7 @@ JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_acquire(JNIEnv*, jclass, j
     xr.error = "The headset didn't hand over a display image.";
     return -1;
   }
+  eye.index = index;
   return static_cast<jint>(eye.framebuffers[index]);
 }
 
@@ -1028,37 +1128,44 @@ JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_handMesh(JNIEnv* env, jcla
   return size;
 }
 
-// Puts the film's newest picture, in [framebuffer] with its top row first, on its own layer. Returns
-// whether the layer can show it; if not, the film is drawn in the scene instead.
-JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_film(JNIEnv*, jclass, jint framebuffer, jint width,
-                                                              jint height, jboolean fresh) {
+// Whether the film's own layer has a picture of this size to go on showing.
+JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_filmReady(JNIEnv*, jclass, jint width, jint height) {
+  const Film& film = xr.film;
+  return !film.refused && film.ready && film.width == width && film.height == height;
+}
+
+// A framebuffer to draw the film's newest picture into for its own layer, bottom row first; filmEnd
+// follows. 0 when the layer keeps the picture it has, and -1 when it can't show the film: it is then
+// drawn in the scene instead.
+JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_filmBegin(JNIEnv*, jclass, jint width, jint height) {
   Film& film = xr.film;
-  if (film.refused || width < 1 || height < 1 || width > film.maxWidth || height > film.maxHeight) return false;
+  if (film.refused || width < 1 || height < 1 || width > film.maxWidth || height > film.maxHeight) return -1;
   if (film.chain == XR_NULL_HANDLE || film.width != width || film.height != height) {
     if (!makeFilm(width, height)) {
       LOG("The film's own layer was refused; drawing it in the scene.");
       dropFilm();
       film.refused = true;
-      return false;
+      return -1;
     }
   }
-  if (film.ready && !fresh) return true;
   uint32_t index = 0;
-  if (XR_FAILED(xrAcquireSwapchainImage(film.chain, nullptr, &index))) return film.ready;
+  if (XR_FAILED(xrAcquireSwapchainImage(film.chain, nullptr, &index))) return film.ready ? 0 : -1;
   XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
   wait.timeout = 2000000000LL;
   if (xrWaitSwapchainImage(film.chain, &wait) != XR_SUCCESS || index >= film.framebuffers.size()) {
     film.refused = true;
-    return false;
+    return -1;
   }
-  glDisable(GL_SCISSOR_TEST);
-  glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
-  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, film.framebuffers[index]);
-  // Upside down, because OpenGL's pictures start at the bottom.
-  glBlitFramebuffer(0, 0, width, height, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  film.index = index;
+  return static_cast<jint>(film.framebuffers[index]);
+}
+
+// The picture is drawn: hands it to the headset. False when the layer can't show it.
+JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_filmEnd(JNIEnv*, jclass) {
+  Film& film = xr.film;
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   if (film.levels > 1) {
-    glBindTexture(GL_TEXTURE_2D, film.textures[index]);
+    glBindTexture(GL_TEXTURE_2D, film.textures[film.index]);
     glGenerateMipmap(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, 0);
   }
@@ -1125,7 +1232,8 @@ JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_endFrame(JNIEnv* env, 
     for (int e = 0; e < 2; e++) {
       views[e].pose = xr.views[e].pose;
       views[e].fov = xr.views[e].fov;
-      views[e].subImage.swapchain = xr.eyes[e].chain;
+      views[e].subImage.swapchain = xr.eyes[xr.multiview ? 0 : e].chain;
+      views[e].subImage.imageArrayIndex = xr.multiview ? e : 0;
       views[e].subImage.imageRect.extent = {xr.eyes[e].width, xr.eyes[e].height};
     }
     layer.space = xr.local;
@@ -1156,11 +1264,7 @@ JNIEXPORT jstring JNICALL Java_app_marqueevr_xr_XrNative_error(JNIEnv* env, jcla
 }
 
 JNIEXPORT void JNICALL Java_app_marqueevr_xr_XrNative_destroy(JNIEnv* env, jclass) {
-  for (auto& eye : xr.eyes) {
-    if (!eye.framebuffers.empty()) glDeleteFramebuffers(static_cast<GLsizei>(eye.framebuffers.size()), eye.framebuffers.data());
-    if (eye.depth) glDeleteRenderbuffers(1, &eye.depth);
-    if (eye.chain) xrDestroySwapchain(eye.chain);
-  }
+  dropEyes();
   dropFilm();
   auto drop = xr.instance ? function<PFN_xrDestroyHandTrackerEXT>("xrDestroyHandTrackerEXT") : nullptr;
   for (auto& hand : xr.hands)

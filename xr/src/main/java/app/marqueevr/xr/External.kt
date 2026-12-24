@@ -6,6 +6,8 @@ import android.opengl.GLES30 as G
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import app.marqueevr.cinema.ScreenPlacement
+import app.marqueevr.scene.FilmLayer
 import app.marqueevr.scene.VideoSource
 import app.marqueevr.scene.gl.GL_FRAMEBUFFER_SRGB
 
@@ -36,12 +38,17 @@ class ExternalTexture(width: Int, height: Int) {
   val hasFrame: Boolean
     get() = fresh
 
+  /** Whether it has ever had a picture, which it keeps until the next. */
+  var filled = false
+    private set
+
   /** Takes the newest picture, if there is one. Returns whether there was. */
   fun latch(): Boolean {
     if (!fresh) return false
     fresh = false
     texture.updateTexImage()
     texture.getTransformMatrix(matrix)
+    filled = true
     return true
   }
 
@@ -57,6 +64,8 @@ class ExternalCopy(private val srgbSwitch: Boolean) {
   private val program: Int
   private val transform: Int
   private val linear: Int
+  private val upright: Int
+  private val tap: Int
   private val array = IntArray(1).also { G.glGenVertexArrays(1, it, 0) }[0]
 
   init {
@@ -75,10 +84,23 @@ class ExternalCopy(private val srgbSwitch: Boolean) {
     G.glLinkProgram(program)
     transform = G.glGetUniformLocation(program, "transform")
     linear = G.glGetUniformLocation(program, "linear")
+    upright = G.glGetUniformLocation(program, "upright")
+    tap = G.glGetUniformLocation(program, "tap")
   }
 
-  /** Copies [source] over the whole of [framebuffer], [width] by [height]. */
-  fun draw(source: ExternalTexture, framebuffer: Int, width: Int, height: Int) {
+  /**
+   * Copies [source] over the whole of [framebuffer], [width] by [height]. [bottomFirst]: with its bottom
+   * row first, as the headset's layers want it. [from]: the source's own width and height, for a copy a
+   * quarter as wide and high, each pixel the average of the sixteen it covers.
+   */
+  fun draw(
+      source: ExternalTexture,
+      framebuffer: Int,
+      width: Int,
+      height: Int,
+      bottomFirst: Boolean = false,
+      from: Pair<Int, Int>? = null,
+  ) {
     G.glBindFramebuffer(G.GL_FRAMEBUFFER, framebuffer)
     G.glViewport(0, 0, width, height)
     // Without the switch, the chip always encodes for sRGB, so the shader decodes first.
@@ -90,6 +112,9 @@ class ExternalCopy(private val srgbSwitch: Boolean) {
     G.glUseProgram(program)
     G.glUniformMatrix4fv(transform, 1, false, source.matrix, 0)
     G.glUniform1f(linear, if (srgbSwitch) 0f else 1f)
+    G.glUniform1f(upright, if (bottomFirst) 1f else 0f)
+    // One of the source's pixels, in its texture's own measure.
+    G.glUniform2f(tap, from?.let { source.matrix[0] / it.first } ?: 0f, from?.let { source.matrix[5] / it.second } ?: 0f)
     G.glActiveTexture(G.GL_TEXTURE0)
     G.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, source.id)
     G.glBindVertexArray(array)
@@ -105,10 +130,11 @@ class ExternalCopy(private val srgbSwitch: Boolean) {
     const val VERTEX =
         """#version 300 es
         uniform mat4 transform;
+        uniform float upright;
         out vec2 vUv;
         void main() {
           vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-          vUv = (transform * vec4(corner.x, 1.0 - corner.y, 0.0, 1.0)).xy;
+          vUv = (transform * vec4(corner.x, upright > 0.5 ? corner.y : 1.0 - corner.y, 0.0, 1.0)).xy;
           gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
         }
         """
@@ -119,15 +145,24 @@ class ExternalCopy(private val srgbSwitch: Boolean) {
         precision highp float;
         uniform samplerExternalOES picture;
         uniform float linear;
+        uniform vec2 tap;
         in vec2 vUv;
         out vec4 outColor;
+        vec3 light(vec3 rgb) {
+          return mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, rgb));
+        }
         void main() {
-          vec4 c = texture(picture, vUv);
-          if (linear > 0.5) {
-            vec3 rgb = c.a > 0.0 ? c.rgb / c.a : vec3(0.0);
-            rgb = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, rgb));
-            c.rgb = rgb * c.a;
+          if (tap.x != 0.0) {
+            // Averaged as light, as the smaller copies of a picture are. The film has no see-through parts.
+            vec3 sum = light(texture(picture, vUv + tap).rgb) + light(texture(picture, vUv - tap).rgb) +
+                light(texture(picture, vUv + vec2(tap.x, -tap.y)).rgb) + light(texture(picture, vUv + vec2(-tap.x, tap.y)).rgb);
+            sum *= 0.25;
+            if (linear < 0.5) sum = mix(sum * 12.92, 1.055 * pow(sum, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, sum));
+            outColor = vec4(sum, 1.0);
+            return;
           }
+          vec4 c = texture(picture, vUv);
+          if (linear > 0.5) c.rgb = light(c.a > 0.0 ? c.rgb / c.a : vec3(0.0)) * c.a;
           outColor = c;
         }
         """
@@ -151,7 +186,33 @@ class VideoFeed(private val player: QuestPlayer, private val copy: () -> Externa
 
   override fun render(framebuffer: Int, width: Int, height: Int, format: Int) {
     val texture = texture ?: return
-    if (texture.latch()) copy().draw(texture, framebuffer, width, height)
+    texture.latch()
+    if (texture.filled) copy().draw(texture, framebuffer, width, height)
   }
+
+  /** The film on the headset's own layer, drawn there straight from the decoder's picture. [curved]: it can bend. */
+  fun layer(curved: Boolean) =
+      object : FilmLayer {
+        private var size = 1 to 1
+
+        override fun show(place: ScreenPlacement, width: Int, height: Int, fresh: Boolean): Boolean {
+          if (place.radius != null && !curved) return false
+          if (!fresh && XrNative.filmReady(width, height)) return true
+          val texture = texture ?: return false
+          val framebuffer = XrNative.filmBegin(width, height)
+          if (framebuffer < 0) return false
+          size = width to height
+          if (framebuffer == 0) return true
+          texture.latch()
+          copy().draw(texture, framebuffer, width, height, bottomFirst = true)
+          return XrNative.filmEnd()
+        }
+
+        override fun small(framebuffer: Int, width: Int, height: Int) {
+          val texture = texture ?: return
+          texture.latch()
+          copy().draw(texture, framebuffer, width, height, from = size)
+        }
+      }
 }
 

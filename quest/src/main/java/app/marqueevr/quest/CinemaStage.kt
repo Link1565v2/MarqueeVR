@@ -21,6 +21,8 @@ import app.marqueevr.cinema.Environment
 import app.marqueevr.cinema.Mesh3
 import app.marqueevr.cinema.Projection
 import app.marqueevr.cinema.PadMap
+import app.marqueevr.cinema.PanelMove
+import app.marqueevr.cinema.PanelPose
 import app.marqueevr.cinema.ScreenPlacement
 import app.marqueevr.cinema.Stereo
 import app.marqueevr.cinema.V3
@@ -81,7 +83,12 @@ import kotlin.concurrent.thread
 import kotlin.random.Random
 
 /** Everything in the 3D scene: the rooms, the screen, and where the panels float. */
-class CinemaStage(private val activity: AppSystemActivity, private val player: QuestPlayer, private val pads: () -> PadMap) {
+class CinemaStage(
+    private val activity: AppSystemActivity,
+    private val player: QuestPlayer,
+    private val panelMove: PanelMove,
+    private val pads: () -> PadMap,
+) {
   private val scene
     get() = activity.scene
 
@@ -109,28 +116,42 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
   private val controls =
       Entity.create(Panel(R.id.controls_panel), Transform(), Hittable(MeshCollision.NoCollision), Visible(false))
 
-  /** StormAmp's page, where the screen is, in place of the menu while it's open (and no film is). */
-  private val stormAmp =
+  /**
+   * StormAmp's song, where the screen is, while one plays (and no film does). Only looked at: it is never
+   * pointed at, so beams and pinches pass through it to whatever is behind.
+   */
+  private val music =
       Entity.create(Panel(R.id.stormamp_panel), Transform(), Hittable(MeshCollision.NoCollision), Visible(false))
-  private var stormAmpShown = false
+  private var musicShown = false
 
-  fun showStormAmp(shown: Boolean) {
-    stormAmpShown = shown
-    placeStormAmp()
-    // The screen's frame and curtains fit the page while it shows, and the film's again after.
-    updateSurround((playing?.format?.projection ?: Projection.Flat) == Projection.Flat)
-    showPanel(stormAmp, shown && playing == null)
-    // Not before the viewer is placed, when the menu has no place yet either.
-    showPanel(browse, playing == null && !shown && headHeight != null)
+  /** The menu is put away while a song plays (Hide menu in StormAmp's part of it). */
+  private var menuHidden = false
+
+  fun hideMenu(hidden: Boolean) {
+    menuHidden = hidden
+    showPanel(browse, playing == null && headHeight != null && !hidden)
   }
 
-  private fun placeStormAmp() {
-    if (!stormAmpShown) return
+  fun showMusic(shown: Boolean) {
+    musicShown = shown
+    placeMusic()
+    // The screen's frame and curtains fit the song's picture while it shows, and the film's again after.
+    updateSurround((playing?.format?.projection ?: Projection.Flat) == Projection.Flat)
+    showMusicPanel()
+  }
+
+  private fun placeMusic() {
+    if (!musicShown) return
     val place = CinemaLayout.page(settings)
-    stormAmp.setComponents(
+    music.setComponents(
         Transform(Pose(Vector3(place.x, place.y, place.z), facing(place.yaw, place.pitch))),
-        Scale(Vector3(place.width / STORMAMP_WIDTH)),
+        Scale(Vector3(place.width / MUSIC_WIDTH)),
     )
+  }
+
+  /** Shows the song's panel or not; shown, it still can't be pointed at (unlike [showPanel]'s). */
+  private fun showMusicPanel() {
+    music.setComponents(Visible(musicShown && playing == null), Hittable(MeshCollision.NoCollision))
   }
 
   /**
@@ -138,12 +159,29 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
    * during a film, would still catch the beam and the pointer right in front of the viewer.
    */
   private fun showPanel(panel: Entity, visible: Boolean) {
+    shownPanels[panel] = visible
+    // (While one is being moved, the trigger that holds its bar must not press what is on it. Nor do locked
+    // bare hands press anything: see lockPresses.)
+    val catches = visible && panelMove.held == null && !pressesLocked
     panel.setComponents(
         Visible(visible),
-        Hittable(if (visible) MeshCollision.LineTest else MeshCollision.NoCollision),
+        Hittable(if (catches) MeshCollision.LineTest else MeshCollision.NoCollision),
     )
     if (visible) withPanel(panel) { PadButtons.follow(it, pads) }
-    if (panel == controls) barCatches = visible
+    if (panel == controls) barCatches = catches
+  }
+
+  private val shownPanels = HashMap<Entity, Boolean>()
+  private var pressesLocked = false
+
+  /**
+   * Locked bare hands press nothing on the menu or the player bar either: while [locked], neither can be
+   * pointed at. They still show.
+   */
+  fun lockPresses(locked: Boolean) {
+    if (locked == pressesLocked) return
+    pressesLocked = locked
+    for (panel in listOf(browse, controls)) showPanel(panel, shownPanels[panel] == true)
   }
 
   /** How much of the player bar's panel is filled, from the bottom: the rest is see-through. */
@@ -173,7 +211,7 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
    * the panel is out of the pointers' way while one is over that part and none is on the rest.
    */
   fun passPointers(on: List<Boolean?>) {
-    if (!controlsVisible) return
+    if (!controlsVisible || panelMove.held != null || pressesLocked) return
     val catches = on.any { it == true } || on.none { it == false }
     if (catches == barCatches) return
     barCatches = catches
@@ -309,9 +347,9 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
     }
     pointAt(null)
     placePanels()
-    placeStormAmp()
-    showPanel(browse, playing == null && !stormAmpShown)
-    showPanel(stormAmp, playing == null && stormAmpShown)
+    placeMusic()
+    showPanel(browse, playing == null && !menuHidden)
+    showMusicPanel()
   }
 
   private fun placePanels() {
@@ -319,19 +357,99 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
     val seat = CinemaLayout.seat(settings)
     val eye = Vector3(seat[0], seat[1] + head + lift, seat[2])
     val place = CinemaLayout.panels(settings)
-    val menu = CinemaLayout.turn(settings, place.menu)
-    val ahead = Quaternion(0f, CinemaLayout.facing(settings), 0f)
-    browse.setComponents(
-        Transform(Pose(eye + Vector3(menu.x, menu.y, menu.z), ahead)),
-        Scale(Vector3(place.menuScale)),
-    )
+    panelEye = V3(eye.x, eye.y, eye.z)
+    val menu =
+        panelMove.pose(0, panelEye, CinemaLayout.turn(settings, place.menu), CinemaLayout.facing(settings), 0f)
+    browse.setComponents(Transform(menu.pose()), Scale(Vector3(place.menuScale)))
+    grabBars[0] = PanelMove.bar(menu, MENU_WIDTH * place.menuScale, MENU_HEIGHT * place.menuScale)
     // Below the screen and tilted up, like a tray, clear of the seat in front.
     val tray = CinemaLayout.turn(settings, place.tray)
-    val turn = CinemaLayout.heading(settings).let { (yaw, pitch) -> facing(yaw, pitch) }
-    controls.setComponents(
-        Transform(Pose(eye + Vector3(tray.x, tray.y, tray.z), turn * Quaternion(22f, 0f, 0f))),
-        Scale(Vector3(place.trayScale)),
-    )
+    val (yaw, pitch) = CinemaLayout.heading(settings)
+    val bar = panelMove.pose(1, panelEye, tray, yaw, 22f - pitch)
+    controls.setComponents(Transform(bar.pose()), Scale(Vector3(place.trayScale)))
+    grabBars[1] = PanelMove.bar(bar, BAR_WIDTH * place.trayScale, BAR_HEIGHT * place.trayScale)
+  }
+
+  private fun PanelPose.pose() = Pose(Vector3(centre.x, centre.y, centre.z), facing(yaw, -tilt))
+
+  // ---- The bars under the menu and the player bar ----
+
+  /** The viewer's eyes, as the panels were last placed round them. */
+  private var panelEye = V3(0f, 0f, 0f)
+  private val grabBars = arrayOfNulls<CinemaLayout.Handle>(2)
+
+  /** What each grab bar last showed as, so that one lying still needs nothing sent. */
+  private val grabBarsShown = arrayOfNulls<Pair<CinemaLayout.Handle, Boolean>>(2)
+
+  /** Each panel's bar, faint and bright. */
+  private val grabBarParts: List<List<Entity>> by lazy {
+    registerBars()
+    List(2) { BAR_MESHES.map(::hidden) }
+  }
+
+  private fun grabBar(index: Int): CinemaLayout.Handle? {
+    val shows = headHeight != null && if (index == 0) playing == null else controlsVisible
+    return grabBars[index].takeIf { shows }
+  }
+
+  /** The panel whose bar a pointer is on, and how far along the pointer: 0 the menu, 1 the player bar. */
+  fun grabBarAt(from: Vector3, way: Vector3): Pair<Int, Float>? =
+      (0..1)
+          .mapNotNull { i ->
+            grabBar(i)?.let { PanelMove.hit(it, V3(from.x, from.y, from.z), V3(way.x, way.y, way.z)) }?.let { i to it }
+          }
+          .minByOrNull { it.second }
+
+  /** Shows the bars of the panels that show, bright for one in [lit] or held. */
+  fun showGrabBars(lit: Set<Int>) {
+    for (i in 0..1) {
+      val bar = grabBar(i)
+      val shown = bar?.let { it to (i == panelMove.held || (panelMove.held == null && i in lit)) }
+      if (shown == grabBarsShown[i]) continue
+      grabBarsShown[i] = shown
+      grabBarParts[i].forEachIndexed { part, entity ->
+        if (shown == null) entity.setComponent(Visible(false))
+        else
+            entity.setComponents(
+                Transform(
+                    Pose(
+                        Vector3(shown.first.centre.x, shown.first.centre.y, shown.first.centre.z),
+                        facing(shown.first.yaw, shown.first.pitch))),
+                Scale(Vector3(shown.first.width)),
+                Visible((part == 1) == shown.second),
+            )
+      }
+    }
+  }
+
+  /** A pointer takes hold of the bar it is on. False when it is on neither. */
+  fun takePanel(from: Vector3, way: Vector3): Boolean {
+    val index = grabBarAt(from, way)?.first ?: return false
+    val bar = grabBar(index) ?: return false
+    panelMove.take(index, panelEye, bar.centre, V3(from.x, from.y, from.z), V3(way.x, way.y, way.z))
+    showPanel(if (index == 0) browse else controls, true)
+    return true
+  }
+
+  /** The held panel follows the pointer, and goes further away for a positive [push]. */
+  fun dragPanel(from: Vector3, way: Vector3, push: Float, seconds: Float) {
+    // (One that went away while held stays where it was.)
+    if (panelMove.held?.let(::grabBar) == null) return
+    panelMove.drag(panelEye, V3(from.x, from.y, from.z), V3(way.x, way.y, way.z), push, seconds)
+    placePanels()
+  }
+
+  fun releasePanel() {
+    if (panelMove.held == null) return
+    panelMove.release()
+    showPanel(browse, playing == null && headHeight != null && !menuHidden)
+    showPanel(controls, controlsVisible)
+  }
+
+  /** Puts the menu and the player bar back in their usual places. */
+  fun resetPanels() {
+    panelMove.reset()
+    placePanels()
   }
 
   private fun facing(yaw: Float, pitch: Float) =
@@ -475,11 +593,19 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
 
   /** The bar, faint while the pointer is on the screen, and bright while on it or holding it. */
   private val handleBars: List<Entity> by lazy {
+    registerBars()
+    BAR_MESHES.map(::hidden)
+  }
+  private var barsRegistered = false
+
+  /** The bar's two looks, also used under the menu and the player bar. */
+  private fun registerBars() {
+    if (barsRegistered) return
+    barsRegistered = true
     val faint = glowMaterial(Color.argb(110, 235, 235, 240), through = false)
     val bright = glowMaterial(Color.argb(235, 255, 255, 255), through = false)
-    activity.registerMeshCreator("mesh://marquee_handle_faint") { pillMesh(faint) }
-    activity.registerMeshCreator("mesh://marquee_handle_bright") { pillMesh(bright) }
-    listOf("mesh://marquee_handle_faint", "mesh://marquee_handle_bright").map(::hidden)
+    activity.registerMeshCreator(BAR_MESHES[0]) { pillMesh(faint) }
+    activity.registerMeshCreator(BAR_MESHES[1]) { pillMesh(bright) }
   }
   private var handleShown = 0
 
@@ -791,7 +917,8 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
       stars.setComponent(Visible(flat && environment.stars))
     }
     updateSurround(flat)
-    showPanel(browse, playing == null && headHeight != null && !stormAmpShown)
+    showPanel(browse, playing == null && headHeight != null && !menuHidden)
+    showMusicPanel()
     if (playing == null && controlsVisible) setControlsVisible(false)
   }
 
@@ -823,8 +950,8 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
       surroundFor = null
       return
     }
-    // A page covers the screen as a film does, and as close to it: no canvas behind either.
-    val page = stormAmpShown && playing?.plan == null
+    // A song's picture covers the screen as a film does, and as close to it: no canvas behind either.
+    val page = musicShown && playing?.plan == null
     val wanted =
         Triple(environment, if (page) CinemaLayout.page(settings) else screenPlace(), page || playing?.plan != null)
     if (wanted == surroundFor) return
@@ -1162,8 +1289,12 @@ class CinemaStage(private val activity: AppSystemActivity, private val player: Q
 
   companion object {
     private const val PADLOCK_MS = 1_800L
-    /** The StormAmp panel's own width, in metres (ImmersiveActivity's panel), scaled to the screen's. */
-    const val STORMAMP_WIDTH = 1.6f
+    /** The music panel's own width, in metres (ImmersiveActivity's panel), scaled to the screen's. */
+    const val MUSIC_WIDTH = 1.6f
+    /** The menu panel's own size, in metres. */
+    const val MENU_WIDTH = 1.95f
+    const val MENU_HEIGHT = 1.22f
+    private val BAR_MESHES = listOf("mesh://marquee_handle_faint", "mesh://marquee_handle_bright")
     /** The player bar panel's own size, in metres, with room for a settings sheet. */
     const val BAR_WIDTH = 0.8f
     const val BAR_HEIGHT = 0.495f

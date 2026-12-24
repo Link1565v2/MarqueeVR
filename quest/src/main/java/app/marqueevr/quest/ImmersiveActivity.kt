@@ -3,7 +3,6 @@ package app.marqueevr.quest
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
-import android.util.Log
 import android.os.SystemClock
 import android.view.ViewGroup
 import androidx.annotation.OptIn
@@ -11,12 +10,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.SubtitleView
 import app.marqueevr.AppModel
@@ -28,6 +28,7 @@ import app.marqueevr.cinema.PadAction
 import app.marqueevr.cinema.PullRound
 import app.marqueevr.cinema.SeatPick
 import app.marqueevr.cinema.PadMap
+import app.marqueevr.cinema.PanelMove
 import app.marqueevr.cinema.Snacks
 import app.marqueevr.cinema.Venue
 import app.marqueevr.party.HandState
@@ -36,6 +37,7 @@ import app.marqueevr.party.Together
 import app.marqueevr.cinema.V3
 import app.marqueevr.ui.BrowsePanel
 import app.marqueevr.ui.ControlsPanel
+import app.marqueevr.ui.MusicScreen
 import com.meta.spatial.compose.ComposeFeature
 import com.meta.spatial.compose.ComposeViewPanelRegistration
 import com.meta.spatial.core.Entity
@@ -74,6 +76,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import app.marqueevr.stormamp.Music
 import app.marqueevr.stormamp.StormAmpLink
 
 @kotlin.OptIn(com.meta.spatial.core.SpatialSDKExperimentalAPI::class)
@@ -93,10 +96,11 @@ class ImmersiveActivity : AppSystemActivity() {
         model::plexAccountToken,
         model::accountName,
         { model.serverId },
-        "Marquee VR on Quest",
-        ::questStormAmpCookie,
+        "StormLight on Quest",
     )
   }
+  // StormAmp's music: made once, on the main thread (onSceneReady), after the model and the link.
+  private val music by lazy { Music(scope, model, stormAmp) }
   private var stage: CinemaStage? = null
 
   private var lastActivity = 0L
@@ -114,7 +118,9 @@ class ImmersiveActivity : AppSystemActivity() {
         RemoteSystem(
             { model.pads.value }, ::onActions,
             ::onButtons, ::onGrip, ::onStick, ::onAim, ::onPinch, ::handGrabs, ::onPointers, ::onSpread, ::onPull,
-            ::onThumb, { model.handsLocked.value }, ::onMiddle) {
+            ::onThumb, { model.handsLocked.value }, ::onMiddle, ::movesPanel,
+            // Locked bare hands press nothing on the menus either; only snacks are theirs.
+            { bare -> stage?.lockPresses(bare && model.handsLocked.value) }) {
               hands = it
             })
   }
@@ -131,7 +137,9 @@ class ImmersiveActivity : AppSystemActivity() {
         sunColor = Vector3(0f),
         sunDirection = Vector3(0f, 1f, 0f),
     )
-    val stage = CinemaStage(this, player) { model.pads.value }.also { this.stage = it }
+    val store = PreferenceStore(applicationContext)
+    val stage =
+        CinemaStage(this, player, PanelMove(store::get, store::set)) { model.pads.value }.also { this.stage = it }
     scope.launch {
       // Position changes twice a second, but the scene only cares about the rest.
       combine(model.playing, model.cinema) { playing, cinema ->
@@ -146,13 +154,17 @@ class ImmersiveActivity : AppSystemActivity() {
           }
     }
     scope.launch { player.cues.collect { stage.setHasCues(it.isNotEmpty()) } }
+    val music = music
     scope.launch {
-      combine(stormAmp.state.map { it.showing != null }, model.playing.map { it != null }) { shown, film -> shown && !film }
+      // A song is on the big screen while one is loaded and no film plays; the menu stays up beside it.
+      combine(music.state.map { it.now != null }, model.playing.map { it != null }) { song, film -> song && !film }
           .distinctUntilChanged()
-          .collect { stage.showStormAmp(it) }
+          .collect { stage.showMusic(it) }
     }
-    // A film starting puts StormAmp away, which closes its page, so its music stops.
-    scope.launch { model.playing.map { it != null }.distinctUntilChanged().collect { if (it) stormAmp.hide() } }
+    scope.launch {
+      // Hide menu, in StormAmp's part of it: away while the song plays, to leave the big screen clear.
+      music.state.map { it.menuHidden }.distinctUntilChanged().collect { stage.hideMenu(it) }
+    }
     snacks.onThrow = together::threw
     scope.launch {
       // An invitation during a film brings up the player bar, where it shows.
@@ -163,11 +175,10 @@ class ImmersiveActivity : AppSystemActivity() {
     scope.launch {
       together.state.collect { updateVoice() }
     }
-    // Signing out of Plex leaves nothing of that person's behind: StormAmp sign-ins, the room, the page's storage.
+    // Signing out of Plex leaves nothing of that person's behind: StormAmp sign-ins and the room.
     model.onSignOut {
       stormAmp.disconnectAll()
       together.leave()
-      android.webkit.WebStorage.getInstance().deleteAllData()
     }
     model.start()
   }
@@ -176,6 +187,10 @@ class ImmersiveActivity : AppSystemActivity() {
 
   /** False while the app isn't in front (the system menu is open, or the headset is coming off). */
   private var focused = true
+
+  /** Whether the app shows, though maybe behind the system menu; and [seen], whether anyone is there to see it. */
+  private var inView = true
+  private var seen by mutableStateOf(true)
 
   /** False from the headset coming off until it is back on. */
   private var worn = true
@@ -205,11 +220,12 @@ class ImmersiveActivity : AppSystemActivity() {
 
   /** The headset went on or off, or the app came to the front or left it. */
   private fun presenceChanged() {
-    // Before the scene is ready there is no room or page yet; the room's state sets the voices then.
+    seen = inView && worn
+    // Before the scene is ready there is no room or music yet; the room's state sets the voices then.
     if (stage == null) return
     updateVoice()
-    // StormAmp's music stops with the film, and picks up where the page left it.
-    pauseStormAmpPage(!(focused && worn))
+    // StormAmp's song pauses with the film, and waits to be started again.
+    if (!(focused && worn)) music.pause()
   }
 
   override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
@@ -305,7 +321,10 @@ class ImmersiveActivity : AppSystemActivity() {
 
   /** Buttons set to something the usual ones don't do, as [PadAction.bit]s. */
   private fun onActions(pressed: Int) {
-    if (pressed and PadAction.Recentre.bit != 0) stage?.recenter()
+    if (pressed and PadAction.Recentre.bit != 0) {
+      stage?.recenter()
+      stage?.resetPanels()
+    }
     if (model.playing.value == null) return
     if (pressed and PadAction.PlayPause.bit != 0) model.togglePlaying()
     if (pressed and PadAction.SkipBack.bit != 0) model.seekBy(-10_000)
@@ -321,8 +340,10 @@ class ImmersiveActivity : AppSystemActivity() {
     if (!bare && pressed and BACK != 0 && hideAim()) return
     if (model.playing.value == null) {
       if (!bare && pressed and BACK != 0) {
-        if (stormAmp.state.value.showing != null) stormAmp.hide() else model.back()
-      }
+        // A menu put away for a song comes back first. Then back a page inside StormAmp's part of the menu,
+        // if that is where the viewer is.
+        if (!music.showMenu() && !music.back()) model.back()
+      } else if (!bare && pressed and SHOW != 0) music.showMenu()
       return
     }
     if (held != 0) lastActivity = SystemClock.uptimeMillis()
@@ -389,6 +410,41 @@ class ImmersiveActivity : AppSystemActivity() {
     stage.update(model.playing.value, grip.settings)
   }
 
+  /** The hand that holds the bar under the menu or the player bar, to move it. */
+  private var barHand: Entity? = null
+  private var barTime = 0L
+
+  /** Hands with a trigger, pinch or grip held already: one that begins off a bar doesn't take hold of it. */
+  private val closedHands = HashSet<Entity>()
+
+  /**
+   * Moves the menu or the player bar with a [hand] whose trigger, pinch or grip began on the bar
+   * under it, until it is let go. True while it does, when nothing else it presses counts.
+   */
+  private fun movesPanel(hand: Entity, closed: Boolean, buttons: Int, allowed: Boolean): Boolean {
+    val stage = stage ?: return false
+    val began = if (closed) closedHands.add(hand) else false.also { closedHands.remove(hand) }
+    val pose = hand.tryGetComponent<Transform>()?.transform
+    if (hand == barHand && !closed) releaseBar()
+    if (began && allowed && barHand == null && pose != null && stage.takePanel(pose.t, pose.forward())) {
+      barHand = hand
+      barTime = SystemClock.uptimeMillis()
+    }
+    if (hand != barHand) return false
+    val now = SystemClock.uptimeMillis()
+    val seconds = (now - barTime).coerceAtMost(100) / 1000f
+    barTime = now
+    lastActivity = now
+    lastGripAt = now
+    if (pose != null) stage.dragPanel(pose.t, pose.forward(), growth(buttons, seconds), seconds)
+    return true
+  }
+
+  private fun releaseBar() {
+    barHand = null
+    stage?.releasePanel()
+  }
+
   /** The screen's size while two pinching hands stretch it, until they let go. */
   private var spreading: CinemaSettings? = null
 
@@ -427,8 +483,8 @@ class ImmersiveActivity : AppSystemActivity() {
    * A bare hand's middle-finger pinch, which arrives as B or Y (the headset can take a ring-finger
    * pinch for one). A short one brings the player bar up or puts it away, or goes back in the
    * menus. [held] for a second, it locks the hands, so that no gesture does
-   * anything until it is held again; pressing what is on a menu, and picking up and throwing
-   * snacks, still work meanwhile.
+   * anything until it is held again, and nothing on a menu is pressed; only picking up and throwing
+   * snacks still works meanwhile.
    */
   private fun onMiddle(held: Boolean) {
     val now = SystemClock.uptimeMillis()
@@ -436,7 +492,6 @@ class ImmersiveActivity : AppSystemActivity() {
     val playing = model.playing.value != null
     if (held) {
       val lock = !model.handsLocked.value
-      Log.i(INPUT_LOG, if (lock) "hands locked" else "hands unlocked")
       model.setHandsLocked(lock)
       // The bar going away, or coming up, shows that it took.
       if (lock) {
@@ -448,12 +503,10 @@ class ImmersiveActivity : AppSystemActivity() {
         if (playing) showControls()
       }
     } else if (!model.handsLocked.value) {
-      Log.i(INPUT_LOG, "middle finger tap")
       handBeamUntil = now + HAND_BEAM_MS
       when {
         playing -> toggleBarByHand()
-        stormAmp.state.value.showing != null -> stormAmp.hide()
-        else -> model.back()
+        else -> if (!music.showMenu() && !music.back()) model.back()
       }
     }
   }
@@ -506,7 +559,6 @@ class ImmersiveActivity : AppSystemActivity() {
    */
   private fun onThumb(swiped: Int) {
     val stage = stage ?: return
-    Log.i(INPUT_LOG, "thumb gesture ${Integer.toHexString(swiped)}")
     if (model.handsLocked.value) return
     lastActivity = SystemClock.uptimeMillis()
     handBeamUntil = lastActivity + HAND_BEAM_MS
@@ -524,6 +576,14 @@ class ImmersiveActivity : AppSystemActivity() {
     val across = (if (swiped and right != 0) 1 else 0) - (if (swiped and left != 0) 1 else 0)
     if (across != 0) stage.nudge(across * CinemaLayout.NUDGE)
     if (swiped and tap != 0 && model.playing.value != null) toggleBarByHand()
+    // With a song on, the same tap puts the menu away and brings it back.
+    else if (swiped and tap != 0 && music.onScreen) {
+      val now = SystemClock.uptimeMillis()
+      if (now - barToggledAt >= 400) {
+        barToggledAt = now
+        music.toggleMenu()
+      }
+    }
   }
 
   private fun growth(buttons: Int, seconds: Float): Float {
@@ -590,6 +650,10 @@ class ImmersiveActivity : AppSystemActivity() {
    */
   private fun onPointers(active: List<Entity>) {
     val stage = stage ?: return
+    // A hand that went out of sight lets go.
+    closedHands.retainAll(active.toSet())
+    if (barHand != null && barHand !in active) releaseBar()
+    val overGrab = HashSet<Int>()
     val now = SystemClock.uptimeMillis()
     val handBeams = now < handBeamUntil || seats.showing(now)
     var panel = false
@@ -601,6 +665,8 @@ class ImmersiveActivity : AppSystemActivity() {
           val pose = entity.tryGetComponent<Transform>()?.transform ?: return@mapNotNull null
           val onBar = stage.onBar(pose.t, pose.forward())
           overBar += onBar
+          val grab = stage.grabBarAt(pose.t, pose.forward())
+          grab?.let { overGrab += it.first }
           pressing = pressing || controller.buttonState and ButtonBits.AllButtonClickMask != 0
           val bare = controller.type == ControllerType.HAND
           if (bare && !handBeams) return@mapNotNull null
@@ -610,12 +676,13 @@ class ImmersiveActivity : AppSystemActivity() {
           if (bare) {
             if (stage.isPanel(hit?.entity)) return@mapNotNull null
           } else if (stage.isPanel(hit?.entity)) panel = true
-          Triple(pose.t, pose.q, hit?.distance ?: BEAM_MISS)
+          Triple(pose.t, pose.q, listOfNotNull(hit?.distance, grab?.second).minOrNull() ?: BEAM_MISS)
         }
     // Not while a button is down: a slider being dragged keeps its hold wherever the hand goes.
     if (!pressing) stage.passPointers(overBar)
     onPanel = panel
     stage.showBeams(pointers)
+    stage.showGrabBars(overGrab)
   }
 
   /**
@@ -639,11 +706,13 @@ class ImmersiveActivity : AppSystemActivity() {
     val stage = stage ?: return false
     val now = SystemClock.uptimeMillis()
     val aimPose = hand?.tryGetComponent<Transform>()?.transform
-    stage.showHandle(if (grip != null) 2 else aimPose?.let { stage.handleAim(it.t, it.forward()) } ?: 0)
+    // On the bar under a panel, or holding it, nothing behind that counts.
+    val onGrabBar = barHand != null || aimPose?.let { stage.grabBarAt(it.t, it.forward()) } != null
+    stage.showHandle(if (grip != null) 2 else if (onGrabBar) 0 else aimPose?.let { stage.handleAim(it.t, it.forward()) } ?: 0)
     // Seats can be picked with the player bar closed too: the halo shows only on a seat aimed at.
     val pose = hand?.tryGetComponent<Transform>()?.transform
     var chair: Int? = null
-    if (pose != null && grip == null) {
+    if (pose != null && grip == null && !onGrabBar) {
       val way = pose.forward()
       chair = stage.chairAt(pose.t, way)?.takeIf { found ->
         // Someone else sits there.
@@ -696,6 +765,7 @@ class ImmersiveActivity : AppSystemActivity() {
       else -> Unit
     }
     focused = state == SessionState.FOCUSED
+    inView = focused || state == SessionState.VISIBLE
     // The app only comes to the front on someone's head, whether or not the headset said it was put on.
     if (focused) worn = true
     presenceChanged()
@@ -718,6 +788,7 @@ class ImmersiveActivity : AppSystemActivity() {
   override fun onRecenter(isUserInitiated: Boolean) {
     super.onRecenter(isUserInitiated)
     stage?.recenter()
+    if (isUserInitiated) stage?.resetPanels()
   }
 
   override fun onSpatialShutdown() {
@@ -737,20 +808,18 @@ class ImmersiveActivity : AppSystemActivity() {
 
   override fun registerPanels(): List<PanelRegistration> =
       listOf(
-          panel(R.id.browse_panel, 1.95f, 1.22f, 656f) {
-            Box(Modifier.logPresses("menu")) { BrowsePanel(model, together = together, keyboard = true, stormAmp = stormAmp) }
+          panel(R.id.browse_panel, CinemaStage.MENU_WIDTH, CinemaStage.MENU_HEIGHT, 656f) {
+            Box { BrowsePanel(model, together = together, keyboard = true, stormAmp = stormAmp, music = music)
+            }
           },
-          // 16:10, the page and the strip along its bottom; scaled to the screen's size (CinemaStage).
-          panel(R.id.stormamp_panel, CinemaStage.STORMAMP_WIDTH, 1.0f, 800f) { StormAmpScreen(stormAmp) },
+          // 16:10, the song that plays; only looked at, and scaled to the screen's size (CinemaStage).
+          panel(R.id.stormamp_panel, CinemaStage.MUSIC_WIDTH, 1.0f, 800f) { MusicScreen(music) { VizPage(music, seen) } },
           panel(R.id.controls_panel, CinemaStage.BAR_WIDTH, CinemaStage.BAR_HEIGHT, 1320f) {
             val activity =
                 Modifier.pointerInput(Unit) {
                   awaitPointerEventScope {
                     while (true) {
-                      val event = awaitPointerEvent(PointerEventPass.Initial)
-                      if (event.type == PointerEventType.Press || event.type == PointerEventType.Release) {
-                        Log.i(INPUT_LOG, "player bar ${event.type}")
-                      }
+                      awaitPointerEvent(PointerEventPass.Initial)
                       lastActivity = SystemClock.uptimeMillis()
                     }
                   }
@@ -759,19 +828,6 @@ class ImmersiveActivity : AppSystemActivity() {
           },
           panel(R.id.subtitle_panel, 3.2f, 1.8f, 400f) { Subtitles() },
       )
-
-  /** Logs presses on a panel, to see whether a pinch or trigger reaches it. */
-  private fun Modifier.logPresses(name: String) =
-      pointerInput(Unit) {
-        awaitPointerEventScope {
-          while (true) {
-            val event = awaitPointerEvent(PointerEventPass.Initial)
-            if (event.type == PointerEventType.Press || event.type == PointerEventType.Release) {
-              Log.i(INPUT_LOG, "$name ${event.type}")
-            }
-          }
-        }
-      }
 
   private fun panel(
       id: Int,
@@ -851,6 +907,8 @@ private class RemoteSystem(
     private val onThumb: (swiped: Int) -> Unit,
     private val locked: () -> Boolean,
     private val onMiddle: (held: Boolean) -> Unit,
+    private val movesPanel: (hand: Entity, closed: Boolean, buttons: Int, allowed: Boolean) -> Boolean,
+    private val onKind: (bare: Boolean) -> Unit,
     private val onHands: (List<Hand>) -> Unit,
 ) : SystemBase() {
   /** How far apart two pinching bare hands were last frame, while they stretch the screen. */
@@ -883,9 +941,6 @@ private class RemoteSystem(
       var buttons = controller.buttonState
       var down = controller.changedButtons and buttons
       val at = entity.tryGetComponent<Transform>()?.transform?.t?.let { V3(it.x, it.y, it.z) }
-      if (controller.changedButtons != 0) {
-        Log.i(INPUT_LOG, "${controller.type} buttons=${Integer.toHexString(buttons)} changed=${Integer.toHexString(controller.changedButtons)}")
-      }
       if (controller.type == ControllerType.HAND) {
         // The headset reports a finger-and-thumb pinch as A (right hand) or X (left), never as a
         // trigger. Here it stands for the trigger: it aims at seats, jumps and picks up snacks.
@@ -895,10 +950,17 @@ private class RemoteSystem(
         // A bare hand has no grip button: a pinch, or a fist, near a snack picks it up instead
         // of pointing, and opening the hand throws it.
         val closed = buttons and (TRIGGER or GRIP) != 0
+        // One that began on the bar under the menu or the player bar moves that, and nothing else.
+        if (movesPanel(entity, closed, 0, !locked())) {
+          if (at != null) hands += Hand(entity.id.toInt(), at, false, bare = true, tracked = true)
+          pinches.remove(entity)
+          middles.remove(entity)
+          aiming = entity
+          continue
+        }
         val grabbing = closed && at != null && grabs(entity.id.toInt(), at, aiming == entity)
         if (at != null) hands += Hand(entity.id.toInt(), at, grabbing, bare = true, tracked = true)
         if (grabbing) {
-          if (down != 0) Log.i(INPUT_LOG, "pinch taken by a snack")
           buttons = buttons and (TRIGGER or GRIP).inv()
           down = down and (TRIGGER or GRIP).inv()
           pinches[entity] = 0
@@ -933,6 +995,11 @@ private class RemoteSystem(
         actions = actions or PadButtons.actions(pads(), down)
         buttons = PadButtons.usual(pads(), buttons)
         down = PadButtons.usual(pads(), down)
+        if (movesPanel(entity, buttons and (TRIGGER or GRIP) != 0, buttons, true)) {
+          if (at != null) hands += Hand(entity.id.toInt(), at, false)
+          aiming = entity
+          continue
+        }
         if (at != null) hands += Hand(entity.id.toInt(), at, buttons and GRIP != 0)
       }
       if (down != 0) aiming = entity
@@ -968,7 +1035,6 @@ private class RemoteSystem(
     // One bare hand that pinches at nothing and pulls sideways turns the view, and is no click then.
     val puller = pincher?.takeIf { pinching.size == 1 && gripping == null && (it == pulling || pinches[it] != 0) }
     if (onPull(puller)) {
-      if (pulling != puller) Log.i(INPUT_LOG, "pinch turns the view")
       pulling = puller
       puller?.let { pinches[it] = 0 }
     } else if (puller == null) pulling = null
@@ -980,11 +1046,9 @@ private class RemoteSystem(
     if (swiped != 0) onThumb(swiped)
     if (aiming !in active) aiming = active.lastOrNull()
     // A trigger that sits the viewer somewhere else does nothing more.
-    if (onAim(aiming, pulled)) {
-      Log.i(INPUT_LOG, "trigger or pinch jumped to a seat")
-      pressed = pressed and TRIGGER.inv()
-    }
+    if (onAim(aiming, pulled)) pressed = pressed and TRIGGER.inv()
     val bare = active.any { it.getComponent<Controller>().type == ControllerType.HAND }
+    onKind(bare)
     if (pressed != 0 || held != 0) onButtons(pressed, held, bare)
     if (actions != 0) onActions(actions)
   }
@@ -1022,6 +1086,3 @@ private class RemoteSystem(
     }
   }
 }
-
-/** Presses, pinches and what took them, in logcat. */
-private const val INPUT_LOG = "MarqueeInput"

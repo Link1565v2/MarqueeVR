@@ -16,13 +16,21 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,12 +45,32 @@ import app.marqueevr.BrowseState
  * the menu's colour, which libraries show, and the Plex server and sign-in.
  */
 @Composable
-internal fun SettingsPage(state: BrowseState, model: AppModel, sound: Boolean, onOpen: (SidePage) -> Unit) {
+internal fun SettingsPage(
+    state: BrowseState,
+    model: AppModel,
+    sound: Boolean,
+    steam: (() -> Boolean)?,
+    plain: Boolean,
+    onOpen: (SidePage) -> Unit,
+) {
   Column(
       Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(32.dp, 28.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     Label("Settings", Modifier.padding(bottom = 8.dp), size = 30, weight = FontWeight.Bold)
+    if (plain) {
+      // Only where there is a monitor to fill (the PC): the same switch as F and the player bar's button.
+      val on by model.plainFilm.collectAsState()
+      SettingRow(
+          "Just the film: full screen with no cinema",
+          if (on) "On: films fill the monitor. Press F during a film to switch"
+          else "Off: films play in the cinema. Press F during a film to switch",
+          if (on) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+          state = if (on) "On" else "Off",
+      ) {
+        model.setPlainFilm(!on)
+      }
+    }
     if (sound) {
       SettingRow("Sound", "Speaker and microphone", Icons.Default.Headphones) { onOpen(SidePage.Sound) }
     }
@@ -55,6 +83,22 @@ internal fun SettingsPage(state: BrowseState, model: AppModel, sound: Boolean, o
     if (!LocalCompact.current) {
       SettingRow("Controller buttons", "Choose what each button does", Icons.Default.SportsEsports) { onOpen(SidePage.Buttons) }
     }
+    if (steam != null) {
+      // Null until pressed, then whether the PC could start it.
+      var asked by remember { mutableStateOf<Boolean?>(null) }
+      Label("Steam", Modifier.padding(start = 4.dp, top = 16.dp), size = 14, color = Palette.Muted)
+      SettingRow(
+          "Add to Steam again",
+          when (asked) {
+            null -> "Puts StormLight and its artwork back in your Steam library"
+            true -> "Started: a message on your desktop says how it went"
+            false -> "That couldn't be started. Run the setup again to add it"
+          },
+          Icons.Default.Refresh,
+      ) {
+        asked = steam()
+      }
+    }
     Label("Plex", Modifier.padding(start = 4.dp, top = 16.dp), size = 14, color = Palette.Muted)
     SettingRow("Change server", "Now on ${state.serverName}", Icons.Default.Dns) { model.pickServer() }
     SettingRow("Sign out", "Unlink this device from your Plex account", Icons.AutoMirrored.Filled.Logout) {
@@ -64,7 +108,7 @@ internal fun SettingsPage(state: BrowseState, model: AppModel, sound: Boolean, o
 }
 
 @Composable
-private fun SettingRow(title: String, about: String, icon: ImageVector, onClick: () -> Unit) {
+private fun SettingRow(title: String, about: String, icon: ImageVector, state: String? = null, onClick: () -> Unit) {
   Row(
       Modifier.widthIn(max = 620.dp)
           .fillMaxWidth()
@@ -81,5 +125,7 @@ private fun SettingRow(title: String, about: String, icon: ImageVector, onClick:
       Label(title, size = 18, weight = FontWeight.Medium)
       Label(about, size = 14, color = Palette.Muted)
     }
+    // A switch says which way it is.
+    if (state != null) Label(state, size = 18, weight = FontWeight.Bold, color = if (state == "On") Palette.Bulb else Palette.Muted)
   }
 }

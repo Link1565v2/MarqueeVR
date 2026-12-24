@@ -18,6 +18,7 @@ import app.marqueevr.plex.Hub
 import app.marqueevr.plex.LibrarySection
 import app.marqueevr.plex.Marker
 import app.marqueevr.plex.MediaItem
+import app.marqueevr.plex.Part
 import app.marqueevr.plex.PlexAccount
 import app.marqueevr.plex.PlexException
 import app.marqueevr.plex.PlexHttp
@@ -81,6 +82,22 @@ interface Shared {
   fun close(): Boolean
 
   fun placeChanged(environment: Environment)
+}
+
+/**
+ * Something that isn't Plex's using the player (StormAmp's music and videos): told what the player does with it.
+ * A song plays with nothing in [AppModel.playing]; a video is there like a film ([AppModel.playOutside]).
+ */
+interface Outside {
+  fun ended()
+
+  fun failed(message: String)
+
+  /** The viewer asked for what comes after this video. */
+  fun nextWanted() {}
+
+  /** The video was closed, by the viewer or by a film starting. */
+  fun closed() {}
 }
 
 enum class VolumeBoost(val label: String, val decibels: Int) {
@@ -475,6 +492,30 @@ class AppModel(
 
   // ---- Playback ----
 
+  /** Who is told about a song or video that isn't Plex's. */
+  var outside: Outside? = null
+
+  /**
+   * Puts a video that isn't Plex's on the screen, with the player bar, as a film is. [item]'s key begins
+   * [OUTSIDE]; nothing is told to Plex about it, and nobody in a room is taken along.
+   */
+  fun playOutside(item: MediaItem, url: String, headers: Map<String, String>, next: MediaItem? = null) {
+    playJob?.cancel()
+    endSession(continuing = true)
+    networkRetries = 0
+    val plan =
+        PlaybackPlan(
+            item = item, part = Part(file = item.title), url = url, headers = headers,
+            session = java.util.UUID.randomUUID().toString(), conversion = null, audio = null, subtitle = null,
+            subtitleUrl = null, startMs = 0)
+    _playing.value = PlayingState(plan = plan, item = item, durationMs = item.duration, next = next)
+    player.load(plan)
+    startReporting(plan)
+  }
+
+  private val PlayingState.isOutside
+    get() = item.ratingKey.startsWith(OUTSIDE)
+
   fun play(item: MediaItem, fromStart: Boolean = false) {
     val startMs = if (fromStart) 0 else item.viewOffset
     if (shared?.play(item, startMs) == true) return
@@ -556,7 +597,7 @@ class AppModel(
   private suspend fun report(plan: PlaybackPlan) {
     val state = _playing.value ?: return
     val server = server ?: return
-    if (state.error != null) return
+    if (state.error != null || state.isOutside) return
     val timeline =
         when {
           !state.playing -> TimelineState.Paused
@@ -585,6 +626,11 @@ class AppModel(
     reportJob?.cancel()
     val state = _playing.value ?: return
     val plan = state.plan ?: return
+    if (state.isOutside) {
+      player.stop()
+      if (!continuing) outside?.closed()
+      return
+    }
     val server = server ?: return
     player.stop()
     scope.launch {
@@ -614,7 +660,7 @@ class AppModel(
   }
 
   fun closePlayer() {
-    if (shared?.close() == true) return
+    if (_playing.value?.isOutside != true && shared?.close() == true) return
     followClose()
   }
 
@@ -634,7 +680,7 @@ class AppModel(
   fun setPlaying(playing: Boolean) {
     val state = _playing.value ?: return
     if (state.playing == playing) return
-    if (shared?.setPlaying(playing) == true) return
+    if (!state.isOutside && shared?.setPlaying(playing) == true) return
     followPlaying(playing)
   }
 
@@ -647,8 +693,8 @@ class AppModel(
   }
 
   fun seekTo(positionMs: Long) {
-    if (_playing.value == null) return
-    if (shared?.seek(positionMs) == true) return
+    val state = _playing.value ?: return
+    if (!state.isOutside && shared?.seek(positionMs) == true) return
     followSeek(positionMs)
   }
 
@@ -767,6 +813,7 @@ class AppModel(
   }
 
   fun playNext() {
+    if (_playing.value?.isOutside == true) return outside?.nextWanted() ?: Unit
     _playing.value?.next?.let { play(it, fromStart = true) }
   }
 
@@ -865,6 +912,13 @@ class AppModel(
 
   private fun restart(forceConversion: Boolean = false) {
     val state = _playing.value ?: return
+    val plan = state.plan
+    if (state.isOutside && plan != null) {
+      // Not Plex's to plan again: the same address, from where it had reached.
+      _playing.update { it?.copy(error = null, buffering = true) }
+      player.load(plan.copy(startMs = state.positionMs))
+      return
+    }
     startPlayback(
         state.item,
         state.positionMs,
@@ -924,6 +978,8 @@ class AppModel(
   }
 
   fun onEnded() {
+    val state = _playing.value
+    if (state == null || state.isOutside) return outside?.ended() ?: if (state != null) closePlayer() else Unit
     // Someone else decides what happens next.
     if (shared?.following == true) return
     val next = _playing.value?.next
@@ -932,9 +988,10 @@ class AppModel(
 
   /** [network] is true when it was the connection that failed, not the file or the playing of it. */
   fun onPlayerError(message: String, network: Boolean = false) {
-    val state = _playing.value ?: return
+    val state = _playing.value ?: return outside?.failed(message) ?: Unit
     val plan = state.plan ?: return
     when {
+      state.isOutside && !(network && networkRetries == 0) -> _playing.update { it?.copy(error = message, buffering = false) }
       plan.conversion != null -> _playing.update { it?.copy(error = message, buffering = false) }
       // A dropped connection says nothing against the file, so it's started again as it was, where it was,
       // once; converting it would cost the server work and the picture quality for the rest of the film.
@@ -1005,6 +1062,8 @@ class AppModel(
       }
 
   companion object {
+    /** How the key of something that isn't Plex's begins ([playOutside]). */
+    const val OUTSIDE = "outside:"
     private const val KEY_CLIENT = "client_id"
     private const val KEY_TOKEN = "token"
     private const val KEY_SERVER = "server"

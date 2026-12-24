@@ -4,12 +4,14 @@ import app.marqueevr.cinema.Hand
 import app.marqueevr.cinema.CinemaSettings
 import app.marqueevr.cinema.Environment
 import app.marqueevr.cinema.Seat
+import app.marqueevr.stormamp.Music
+import app.marqueevr.stormamp.MusicPage
 import java.io.File
 import org.joml.Vector3f
 
 /**
  * Drives the window from a text file, one step per line, so the app can be tested without a person
- * or a headset. Steps: wait, click, type, key, scroll, look, walk, place, seat, chair, curve, shot, status, quit.
+ * or a headset. Steps: wait, click, type, key, scroll, look, walk, place, seat, chair, curve, window, shot, status, quit.
  */
 class Script(file: File, private val window: MainWindow) {
   private val steps = ArrayDeque(file.readLines().filter { it.isNotBlank() })
@@ -61,6 +63,7 @@ class Script(file: File, private val window: MainWindow) {
       "drop" -> window.scriptDrag = false
       "curve" -> cinema { copy(curve = numbers[0]) }
       "shot" -> window.screenshot(File(rest))
+      "window" -> window.resizeWindow(numbers[0].toInt(), numbers[1].toInt())
       "status" -> println("status: ${window.status()}")
       "host" -> window.together { it.host() }
       "join" -> {
@@ -80,6 +83,7 @@ class Script(file: File, private val window: MainWindow) {
             ?.let { model.play(it, fromStart = true) }
       }
       "leave" -> window.together { it.leave() }
+      "close" -> window.change { it.closePlayer() }
       "together" -> window.change { it.openTogether() }
       "forward" -> window.together { it.setForwarding(rest == "on") }
       "invite" -> window.together { it.invite(rest, true) }
@@ -95,6 +99,7 @@ class Script(file: File, private val window: MainWindow) {
           it.tryTyped()
         }
       }
+      "music" -> window.music { music(it, rest.substringBefore(' '), rest.substringAfter(' ', "")) }
       "room" -> println("room: ${window.room()}")
       "quit" -> window.close()
       else -> println("Unknown step: $line")
@@ -103,6 +108,72 @@ class Script(file: File, private val window: MainWindow) {
 
   private fun cinema(change: CinemaSettings.() -> CinemaSettings) =
       window.change { it.setCinema(change(it.cinema.value)) }
+
+  /**
+   * StormAmp's part of the menu, without clicking through it: "music artists", "music artist 3", "music album 0",
+   * "music play 2", "music status" and so on. A number picks from the list the page shows, counted from 0.
+   */
+  private fun music(music: Music, what: String, rest: String) {
+    val state = music.state.value
+    val n = rest.toIntOrNull() ?: 0
+    fun tab(page: MusicPage) {
+      music.open()
+      music.tab(page)
+    }
+    when (what) {
+      "home" -> tab(MusicPage.Home)
+      "artists" -> tab(MusicPage.Artists)
+      "videos" -> tab(MusicPage.Videos)
+      "books" -> tab(MusicPage.Books)
+      "search" -> tab(MusicPage.Search)
+      "artist" -> state.artists.getOrNull(n)?.let { music.go(MusicPage.ArtistOf(it.key, it.title)) }
+      "playlist" -> state.playlists.getOrNull(n)?.let { music.go(MusicPage.PlaylistOf(it.id, it.title)) }
+      "mix" -> state.mixes.getOrNull(n)?.let { music.go(MusicPage.MixOf(it.id, it.title)) }
+      "album" ->
+          state.artist?.sections?.firstOrNull { it.albums.isNotEmpty() }?.albums?.getOrNull(n)
+              ?.let { music.go(MusicPage.AlbumOf(it.key, it.title)) }
+      "book" -> state.books.getOrNull(n)?.let { music.go(MusicPage.BookOf(it.id, it.title)) }
+      "play" ->
+          when (state.page) {
+            is MusicPage.AlbumOf -> state.album?.let { music.play(it.tracks, n, it.album.title) }
+            is MusicPage.PlaylistOf -> state.playlist?.let { music.play(it.items, n, it.playlist.title) }
+            is MusicPage.MixOf -> state.mix?.let { music.play(it.tracks, n, it.mix.title) }
+            else -> println("music: nothing to play on ${state.page}")
+          }
+      "video" -> {
+        // On an artist's page, that artist's; otherwise the list of them all, where StormAmp has one.
+        val list = if (state.page is MusicPage.ArtistOf) state.artistVideos else state.videos ?: state.artistVideos
+        list.getOrNull(n)?.let { music.playVideo(it, list) }
+      }
+      "playbook" -> state.book?.let(music::playBook)
+      "toggle" -> music.toggle()
+      "viz" -> music.setVisualiser(music.state.value.visualiser == app.marqueevr.stormamp.Visualiser.Off)
+      "menu" -> music.vizMenu()
+      "hide" -> music.hideMenu()
+      "mback" -> music.vizMenuBack()
+      "mpick" -> music.state.value.vizMenu?.rows?.getOrNull(n)?.let(music::vizPick)
+      "mmore" -> music.state.value.vizMenu?.rows?.getOrNull(n)?.let(music::vizMore)
+      "vnext" -> music.vizNext()
+      "vprev" -> music.vizPrevious()
+      "watch" -> music.watchVideo()
+      "next" -> music.next()
+      "stop" -> music.stop()
+      "back" -> music.back()
+      "type" -> music.type(rest)
+      "status" -> {
+        val now = state.now
+        val song =
+            now?.let {
+              "title=${it.track.title} index=${it.index} playing=${it.playing} positionMs=${it.positionMs} video=${it.video?.title} viz=${state.visualiser} vizName=${state.vizName} " +
+                  "durationMs=${it.durationMs} error=${it.error}"
+            }
+        println(
+            "music: page=${state.page} loading=${state.loading} error=${state.error} mixes=${state.mixes.size} " +
+                "playlists=${state.playlists.size} artists=${state.artists.size} now: $song")
+      }
+      else -> println("Unknown step: music $what $rest")
+    }
+  }
 }
 
 /** Script help: finds an adapter's system name by its address. */

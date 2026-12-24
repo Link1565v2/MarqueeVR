@@ -61,7 +61,8 @@ internal fun ButtonsPage(model: AppModel) =
       Label("Press one to change it. One button always selects.", size = 15, color = Palette.Muted, lines = 2)
       Label("Bare hands: pinch to select, or with the middle finger for the player bar. To turn, pinch at nothing " +
           "and pull sideways, or swipe your thumb left or right along your index finger. Hold a middle-finger pinch " +
-          "for a second to lock your hands, and again to unlock them.", size = 15, color = Palette.Muted, lines = 3)
+          "for a second to lock your hands, and again to unlock them. Locked hands press nothing on the menus: they " +
+          "only pick up and throw popcorn and tomatoes.", size = 15, color = Palette.Muted, lines = 4)
       HandLockChoice(model)
       Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.weight(1f))

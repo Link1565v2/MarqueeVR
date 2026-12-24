@@ -44,9 +44,11 @@ void main() {
   if (vGloss > 0.0) {
     vec3 eye = getEyeCenter();
     vec3 toEye = normalize(vec3(eye.xy, -eye.z) - vPlace.xyz);
+    vec3 normal = normalize(vNormal);
+    float bend = max(length(dFdx(normal)), length(dFdy(normal)));
     shine += reflections(
-        emissive, vPlace.xyz, normalize(vNormal), toEye, vGloss, vPaint, vBaked,
-        g_MaterialUniform.emissiveFactor, g_MaterialUniform.albedoFactor, 0.12);
+        emissive, vPlace.xyz, normal, toEye, vGloss, vPaint, vBaked,
+        g_MaterialUniform.emissiveFactor, g_MaterialUniform.albedoFactor, 0.12, bend);
   }
   outColor = vec4(exposed(albedo * vLight + shine), 1.0);
 }

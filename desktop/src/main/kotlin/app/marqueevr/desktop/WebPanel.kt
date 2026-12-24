@@ -2,10 +2,6 @@ package app.marqueevr.desktop
 
 import app.marqueevr.scene.*
 
-import androidx.compose.ui.input.pointer.PointerEventType
-import app.marqueevr.stormamp.scriptString
-import app.marqueevr.stormamp.stormAmpPageScript
-import java.awt.event.MouseEvent
 import java.io.File
 import java.nio.ByteBuffer
 import kotlin.concurrent.thread
@@ -17,29 +13,27 @@ import org.cef.CefApp
 import org.cef.CefClient
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
-import org.cef.browser.CefMessageRouter
-import org.cef.network.CefCookieManager
 import org.cef.browser.PixelBrowser
-import org.cef.callback.CefQueryCallback
+import org.cef.callback.CefCallback
+import org.cef.callback.CefResourceReadCallback
+import org.cef.handler.CefDisplayHandlerAdapter
 import org.cef.handler.CefLifeSpanHandlerAdapter
+import org.cef.handler.CefLoadHandler
 import org.cef.handler.CefLoadHandlerAdapter
-import org.cef.handler.CefMessageRouterHandlerAdapter
 import org.cef.handler.CefRequestHandlerAdapter
 import org.cef.handler.CefResourceHandlerAdapter
 import org.cef.handler.CefResourceRequestHandlerAdapter
-import org.cef.callback.CefCallback
-import org.cef.callback.CefResourceReadCallback
 import org.cef.misc.BoolRef
 import org.cef.misc.IntRef
 import org.cef.misc.StringRef
-import org.cef.network.CefResponse
+import org.cef.network.CefCookieManager
 import org.cef.network.CefRequest
+import org.cef.network.CefResponse
 import org.lwjgl.system.MemoryUtil
 
 /**
  * Chromium, started the first time a page is wanted, from the jcef folder beside the app (unpacked
- * there when it was built), keeping its own data (StormAmp's settings in the page, its sign-in) in
- * [data]/browser.
+ * there when it was built), keeping its own data in [data]/browser.
  */
 object Chromium {
   @Volatile private var app: CefApp? = null
@@ -56,41 +50,28 @@ object Chromium {
         builder.cefSettings.windowless_rendering_enabled = true
         builder.cefSettings.root_cache_path = File(data, "browser").absolutePath
         builder.cefSettings.cache_path = File(data, "browser/default").absolutePath
-        builder.cefSettings.persist_session_cookies = true
+        // StormAmp's sign-in is given to each page as it opens (WebPanel.open) and isn't kept after it.
+        builder.cefSettings.persist_session_cookies = false
         builder.cefSettings.locale = "en-US" // (the only language packed: see packageApp)
         builder.cefSettings.log_severity = org.cef.CefSettings.LogSeverity.LOGSEVERITY_DISABLE
-        // Music starts when asked, from a click in the page (which Chromium sees as no click at all).
-        builder.addJcefArgs("--autoplay-policy=no-user-gesture-required", "--disable-features=Translate")
+        // The page only draws: the song itself is played by StormLight's own player, so the page is silent.
+        builder.addJcefArgs("--mute-audio", "--autoplay-policy=no-user-gesture-required", "--disable-features=Translate")
         builder.setAppHandler(object : MavenCefAppHandlerAdapter() {})
         builder.build().also { app = it }
       }
 
-  /** The sign-in for each StormAmp, as StormAmp gave it ("name=value; Path=/; HttpOnly..."). */
-  private val signIns = HashMap<String, String>()
-
-  /** Keeps StormAmp's sign-in for [address] (or with null forgets it), for [signIn] before its page opens. */
-  fun cookie(address: String, cookie: String?) {
-    synchronized(signIns) { if (cookie != null) signIns[address] = cookie else signIns.remove(address) }
-    if (cookie == null && app != null) {
-      thread(name = "chromium sign-out", isDaemon = true) {
-        CefCookieManager.getGlobalManager()?.let {
-          it.deleteCookies(address, "")
-          it.flushStore(null)
-        }
+  /** Forgets the cookies Chromium has for [address] (StormAmp's sign-in), if it was ever started. */
+  fun forget(address: String) {
+    if (app == null) return
+    thread(name = "chromium sign-out", isDaemon = true) {
+      CefCookieManager.getGlobalManager()?.let {
+        it.deleteCookies(address, "")
+        it.flushStore(null)
       }
     }
   }
-
-  fun hasSignIn(address: String) = synchronized(signIns) { address in signIns }
-
-  fun signInCookie(address: String) = synchronized(signIns) { signIns[address] }
 }
 
-/**
- * A web page on a panel: drawn by Chromium into memory at [width] by [height] (at [scale], so pages lay
- * out as on a screen [width]/[scale] wide), pointed at like the other panels. One page at a time:
- * [open] shows one, [close] puts it away and frees Chromium's part for it.
- */
 /**
  * The address StormLight answers itself, inside Chromium, to give a page its sign-in (signInAnswer): on StormAmp's
  * own host, where its cookie belongs (a cookie is for a host on any port), but on another port, where StormAmp's
@@ -115,6 +96,11 @@ private fun onSite(url: String?, site: HttpUrl?): Boolean {
   return there.scheme == site.scheme && there.host == site.host && there.port == site.port
 }
 
+/**
+ * A web page on a panel, only to look at: drawn by Chromium into memory at [width] by [height] (at [scale], so
+ * pages lay out as on a screen [width]/[scale] wide). Nothing in it is pointed at or typed into. One page at a
+ * time: [open] shows one, [close] puts it away and frees Chromium's part for it.
+ */
 class WebPanel(
     override val width: Int,
     override val height: Int,
@@ -123,9 +109,11 @@ class WebPanel(
 ) : Surface {
   @Volatile override var visible = false
 
-  /** A text box in the page is in use (its keys show), StormAmp signed out; on Chromium's threads. */
-  var onTyping: (Boolean) -> Unit = {}
-  var onSignedOut: () -> Unit = {}
+  /** The page's title changed; the page (or Chromium itself) couldn't be loaded. Both on Chromium's threads. */
+  var onTitle: (String) -> Unit = {}
+  /** A line the page wrote on its console (how it answers what [run] asks it). */
+  var onConsole: (String) -> Unit = {}
+  var onFailed: () -> Unit = {}
 
   private val pixels = MemoryUtil.memAlloc(width * height * 4)
   private var changed = false
@@ -142,60 +130,59 @@ class WebPanel(
   @Volatile private var generation = 0
   private val lock = Any()
 
-  /** Shows [url]'s page; links away from [home] (the site itself) aren't followed. Starts Chromium, once. */
-  fun open(url: String, home: String) {
+  /**
+   * Shows [url]'s page, signed in with [cookie] ("name=value", as a request carries it) where there is one.
+   * Links away from [url]'s own site aren't followed. Starts Chromium, once.
+   */
+  fun open(url: String, cookie: String?) {
     // Already showing, or still starting: asking again must not start a second one.
     if (synchronized(lock) { address == url }) return
     val mine = replace(url)
-    val site = home.toHttpUrlOrNull()?.takeIf { it.username.isEmpty() && it.password.isEmpty() }
+    val site = url.toHttpUrlOrNull()?.takeIf { it.username.isEmpty() && it.password.isEmpty() }
     thread(name = "chromium", isDaemon = true) {
       val cef = try {
         Chromium.get(data)
-      } catch (e: Exception) {
+      } catch (e: Throwable) {
         System.err.println("Chromium didn't start: $e")
         // Forgotten, so that opening it again tries again.
-        synchronized(lock) { if (generation == mine) address = null }
+        val wanted = synchronized(lock) { (generation == mine).also { if (it) address = null } }
+        if (wanted) onFailed()
         return@thread
       }
       if (generation != mine) return@thread
       val client = cef.createClient()
-      val router = CefMessageRouter.create()
-      router.addHandler(
-          object : CefMessageRouterHandlerAdapter() {
-            override fun onQuery(
-                browser: CefBrowser,
-                frame: CefFrame,
-                queryId: Long,
-                request: String,
-                persistent: Boolean,
-                callback: CefQueryCallback,
-            ): Boolean {
-              // Only StormAmp's own pages are listened to, not a frame from somewhere else.
-              if (!onSite(frame.url, site)) return false
-              when (request) {
-                "typing" -> onTyping(true)
-                "done" -> onTyping(false)
-                "signedout" -> onSignedOut()
-                else -> return false
-              }
-              callback.success("")
-              return true
-            }
-          },
-          true,
-      )
-      client.addMessageRouter(router)
       client.addLoadHandler(
           object : CefLoadHandlerAdapter() {
             override fun onLoadEnd(browser: CefBrowser, frame: CefFrame, httpStatusCode: Int) {
-              // The page script is for StormAmp's own pages only.
-              if (frame.isMain && onSite(frame.url, site)) {
-                browser.executeJavaScript(
-                    stormAmpPageScript("(m) => window.cefQuery({ request: m, onSuccess() {}, onFailure() {} })"),
-                    frame.url,
-                    0,
-                )
-              }
+              if (frame.isMain && httpStatusCode >= 400 && generation == mine) onFailed()
+            }
+
+            override fun onLoadError(
+                browser: CefBrowser,
+                frame: CefFrame,
+                errorCode: CefLoadHandler.ErrorCode,
+                errorText: String?,
+                failedUrl: String?,
+            ) {
+              // (Aborted is a page put away or replaced while it loaded, not one that can't be had.)
+              if (frame.isMain && errorCode != CefLoadHandler.ErrorCode.ERR_ABORTED && generation == mine) onFailed()
+            }
+          })
+      client.addDisplayHandler(
+          object : CefDisplayHandlerAdapter() {
+            override fun onTitleChange(browser: CefBrowser, title: String?) {
+              if (title != null && generation == mine) onTitle(title)
+            }
+
+            override fun onConsoleMessage(
+                browser: CefBrowser,
+                level: org.cef.CefSettings.LogSeverity,
+                message: String?,
+                source: String?,
+                line: Int,
+            ): Boolean {
+              if (message != null && generation == mine) onConsole(message)
+              return true
             }
           })
       client.addRequestHandler(
@@ -206,7 +193,7 @@ class WebPanel(
                 request: CefRequest,
                 userGesture: Boolean,
                 isRedirect: Boolean,
-            ) = !onSite(request.url, site) && request.url != signInAddress(home) // (Tidal and the like: not opened here)
+            ) = !onSite(request.url, site) && request.url != signInAddress(url) // (anywhere else: not opened here)
 
             override fun getResourceRequestHandler(
                 browser: CefBrowser?,
@@ -216,22 +203,22 @@ class WebPanel(
                 isDownload: Boolean,
                 requestInitiator: String?,
                 disableDefaultHandling: BoolRef?,
-            ) = if (request.url == signInAddress(home)) signInAnswer(home, url) else null
+            ) = if (cookie != null && request.url == signInAddress(url)) signInAnswer(url, cookie) else null
           })
       client.addLifeSpanHandler(
           object : CefLifeSpanHandlerAdapter() {
             override fun onBeforePopup(browser: CefBrowser, frame: CefFrame, url: String?, name: String?) = true
           })
       // With a sign-in to give it, the page opens through signInAddress, which gives it to Chromium.
-      val first = if (Chromium.hasSignIn(home)) signInAddress(home) else url
+      val first = if (cookie != null) signInAddress(url) else url
       val page = PixelBrowser(client, first, null, width, height, scale) { bgra, w, h -> paint(mine, bgra, w, h) }
       page.createImmediately()
-      page.setFocus(true)
       val wanted =
           synchronized(lock) {
             if (generation == mine) {
               this.client = client
               browser = page
+              if (!seen) page.setWindowlessFrameRate(1)
             }
             generation == mine
           }
@@ -244,11 +231,11 @@ class WebPanel(
   }
 
   /**
-   * StormLight's own answer for [home]'s signInAddress (never sent anywhere): on to [url], with StormAmp's
-   * sign-in as StormAmp itself would set it. Chromium keeps a cookie set this way, but not one set from here
-   * through its cookie manager.
+   * StormLight's own answer for [url]'s signInAddress (never sent anywhere): on to [url], with StormAmp's
+   * sign-in set as StormAmp itself would set it. Chromium keeps a cookie set this way, but not one set from
+   * here through its cookie manager.
    */
-  private fun signInAnswer(home: String, url: String) =
+  private fun signInAnswer(url: String, cookie: String) =
       object : CefResourceRequestHandlerAdapter() {
         override fun getResourceHandler(browser: CefBrowser?, frame: CefFrame?, request: CefRequest) =
             object : CefResourceHandlerAdapter() {
@@ -261,7 +248,10 @@ class WebPanel(
                 response.status = 302
                 response.statusText = "Found"
                 response.mimeType = "text/html"
-                Chromium.signInCookie(home)?.let { response.setHeaderByName("Set-Cookie", it, true) }
+                // (overwrite false: one Set-Cookie for each, should there be more than one)
+                for (one in cookie.split(';').map { it.trim() }.filter { '=' in it }) {
+                  response.setHeaderByName("Set-Cookie", "$one; Path=/; HttpOnly", false)
+                }
                 response.setHeaderByName("Cache-Control", "no-store", true)
                 response.setHeaderByName("Location", url, true)
                 responseLength.set(0)
@@ -280,8 +270,30 @@ class WebPanel(
             }
       }
 
+  /**
+   * Whether anyone can see the panel: false with the window minimised or the headset off. The page then
+   * all but stands still: one picture a second, the fewest Chromium takes. (Its call for hiding a page
+   * does nothing on Windows.)
+   */
+  @Volatile var seen = true
+    set(value) {
+      if (field == value) return
+      synchronized(lock) {
+        field = value
+        browser?.setWindowlessFrameRate(if (value) RATE else 1)
+      }
+    }
+
+  /** Runs [script] in the page, if one is open (before it is, nothing happens). */
+  fun run(script: String) {
+    browser?.let { it.executeJavaScript(script, it.url, 0) }
+  }
+
+  /** Puts the page away, and StormAmp's sign-in with it: Chromium has it only while the page shows. */
   fun close() {
+    val was = synchronized(lock) { address }
     replace(null)
+    was?.toHttpUrlOrNull()?.let { Chromium.forget("${it.scheme}://${it.host}:${it.port}/") }
   }
 
   /**
@@ -307,18 +319,6 @@ class WebPanel(
       changed = true
     }
     return mine
-  }
-
-  // ---- Typing (StormLight's keys, or the PC's own keyboard) ----
-
-  fun type(text: String) = run("window.marqueeType(${scriptString(text)})")
-
-  fun erase() = run("window.marqueeErase()")
-
-  fun enter() = run("window.marqueeEnter()")
-
-  private fun run(script: String) {
-    browser?.let { it.executeJavaScript(script, it.url, 0) }
   }
 
   // ---- Pictures ----
@@ -353,16 +353,11 @@ class WebPanel(
     }
   }
 
-  override fun pointer(type: PointerKind, u: Float, v: Float, pressed: Boolean, scroll: Float) {
-    val page = browser ?: return
-    val x = (u * page.viewWidth()).toInt()
-    val y = (v * page.viewHeight()).toInt()
-    when (type) {
-      PointerKind.Press -> page.mouse(MouseEvent.MOUSE_PRESSED, x, y, true)
-      PointerKind.Release -> page.mouse(MouseEvent.MOUSE_RELEASED, x, y, false)
-      PointerKind.Exit -> page.mouse(MouseEvent.MOUSE_EXITED, x, y, false)
-      PointerKind.Scroll -> page.wheel(x, y, if (scroll > 0) 1 else -1)
-      else -> page.mouse(if (pressed) MouseEvent.MOUSE_DRAGGED else MouseEvent.MOUSE_MOVED, x, y, pressed)
-    }
+  /** Only looked at: a pointer does nothing here. */
+  override fun pointer(type: PointerKind, u: Float, v: Float, pressed: Boolean, scroll: Float) {}
+
+  private companion object {
+    /** Pictures a second, Chromium's usual for a page drawn into memory. */
+    const val RATE = 30
   }
 }

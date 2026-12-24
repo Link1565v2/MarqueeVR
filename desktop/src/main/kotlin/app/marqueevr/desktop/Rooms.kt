@@ -351,3 +351,19 @@ private object SteamGame {
           .getOrNull()
           ?.takeIf { it.isDirectory }
 }
+
+/** "Add to Steam again" in Settings: StormLight.exe redoes what the setup did, with its artwork. */
+internal object SteamAgain {
+  /** Null where there is nothing to offer: not started from StormLight.exe, or no Steam on this PC. */
+  val action: (() -> Boolean)? by lazy {
+    val exe = System.getProperty("marquee.exe")?.let(::File)?.takeIf { it.isFile }
+    val steam =
+        runCatching {
+              ProcessBuilder("reg.exe", "query", "HKCU\\Software\\Valve\\Steam", "/v", "SteamPath")
+                  .redirectErrorStream(true).start().run { inputStream.readBytes(); waitFor() == 0 }
+            }
+            .getOrDefault(false)
+    if (exe == null || !steam) null
+    else ({ runCatching { ProcessBuilder(exe.path, "--steam").directory(exe.parentFile).start() }.isSuccess })
+  }
+}

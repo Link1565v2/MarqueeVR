@@ -99,7 +99,16 @@ class XrActivity : ComponentActivity() {
       copy = ExternalCopy(gl.srgbSwitch)
       runOnUiThread { app.setPassthrough(headset.passthrough) }
       app.video.prepare()
-      val stage = Stage(app.video, perVertexLight = true)
+      val stage =
+          try {
+            Stage(app.video, perVertexLight = true, bothEyes = headset.bothEyes)
+          } catch (e: IllegalStateException) {
+            if (!headset.bothEyes) throw e
+            Log.w(TAG, "The chip won't draw both eyes at once", e)
+            headset.separateEyes()
+            Stage(app.video, perVertexLight = true)
+          }
+      val layer = app.video.layer(headset.curvedLayers)
       headset.afterLeftEye = { width, height -> captureIfAsked(width, height, headset) }
       var last = System.nanoTime()
       while (!stopping) {
@@ -113,6 +122,7 @@ class XrActivity : ComponentActivity() {
         val now = System.nanoTime()
         val seconds = ((now - last) / 1e9f).coerceAtMost(0.1f)
         last = now
+        stage.filmLayer = layer.takeIf { app.model.sharpFilm.value }
         frame(headset, stage, seconds)
       }
       // The headset ended it for a reason of its own (a session that wouldn't start, say).
@@ -147,19 +157,19 @@ class XrActivity : ComponentActivity() {
           app.updateBoards(stage)
           rays = app.controllers(vr, seconds)
           stage.controllers = vr.input.mapNotNull { hand -> hand.ray.takeIf { !hand.bare } }
-          stage.filmBehind = app.model.sharpFilm.value && vr.showFilm(stage)
           app.updateSnacks(stage, app.hands(vr), seconds)
           app.updatePeople(vr.viewerHead, app.hands(vr))
           stage.marked = app.marked
           stage.aim = app.aim
           stage.handle = app.handle
+          stage.grabBars = app.grabBars
           stage.padlock = app.padlock
         },
-        draw = { projection, view, left ->
+        draw = { eyes ->
           // A bare hand's pointer line runs along the headset's own aim, from where that starts,
           // as in the Meta version: not from the fingertip.
-          if (left) stage.hands = vr.handShapes(stage.eye)
-          stage.draw(projection, view, left, app.boards, rays)
+          if (eyes[0].left) stage.hands = vr.handShapes(stage.eye)
+          stage.draw(eyes, app.boards, rays)
         },
         screen = { stage.placement.takeIf { stage.filmBehind } },
         split = { app.model.playing.value?.format?.stereo ?: Stereo.Mono },
@@ -200,7 +210,9 @@ class XrActivity : ComponentActivity() {
     if (!request.delete()) return
     Log.i(TAG, "Capture: head ${headset.headDirections()}")
     val pixels = java.nio.ByteBuffer.allocateDirect(width * height * 4)
+    XrNative.readLeft(true)
     android.opengl.GLES30.glReadPixels(0, 0, width, height, android.opengl.GLES30.GL_RGBA, android.opengl.GLES30.GL_UNSIGNED_BYTE, pixels)
+    XrNative.readLeft(false)
     Thread {
       val picture = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
       picture.copyPixelsFromBuffer(pixels.rewind())

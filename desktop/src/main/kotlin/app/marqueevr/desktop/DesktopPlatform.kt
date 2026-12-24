@@ -114,7 +114,10 @@ class Posters(private val model: () -> AppModel) {
         withContext(Dispatchers.IO) {
           val model = model()
           val request = Request.Builder().url(url)
-          model.server?.let { request.header("X-Plex-Token", it.token) }
+          // StormAmp's pictures go with its sign-in, and never with Plex's.
+          val outside = app.marqueevr.stormamp.StormAmpApi.headersFor(url)
+          if (outside != null) outside.forEach { (name, value) -> request.header(name, value) }
+          else model.server?.let { request.header("X-Plex-Token", it.token) }
           try {
             model.http.client.newCall(request.build()).execute().use { response ->
               val bytes = response.body?.bytes()

@@ -116,7 +116,10 @@ fun QuestUi(model: AppModel, content: @Composable () -> Unit) {
           { url, modifier ->
             val request =
                 ImageRequest.Builder(LocalContext.current).data(url).crossfade(true).apply {
-                  model.server?.let { addHeader("X-Plex-Token", it.token) }
+                  // StormAmp's pictures go with its sign-in, and never with Plex's.
+                  val outside = app.marqueevr.stormamp.StormAmpApi.headersFor(url)
+                  if (outside != null) outside.forEach { (name, value) -> addHeader(name, value) }
+                  else model.server?.let { addHeader("X-Plex-Token", it.token) }
                 }
             AsyncImage(request.build(), null, modifier, contentScale = ContentScale.Crop)
           },

@@ -171,6 +171,7 @@ const val GL_BGRA = 0x80E1
 const val GL_CLAMP_TO_EDGE = 0x812F
 const val GL_UNSIGNED_INT_8_8_8_8_REV = 0x8367
 const val GL_TEXTURE0 = 0x84C0
+const val GL_TEXTURE1 = 0x84C1
 const val GL_TEXTURE_MAX_ANISOTROPY = 0x84FE
 const val GL_PROGRAM_POINT_SIZE = 0x8642
 const val GL_ARRAY_BUFFER = 0x8892

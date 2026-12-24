@@ -6,6 +6,7 @@ import app.marqueevr.cinema.V3
 import app.marqueevr.cinema.CinemaLayout
 import app.marqueevr.cinema.Environment
 import app.marqueevr.cinema.PlainView
+import app.marqueevr.ui.ViewMode
 import app.marqueevr.party.Head
 import app.marqueevr.party.RoomMode
 import app.marqueevr.party.Together
@@ -27,9 +28,11 @@ import org.lwjgl.glfw.GLFWErrorCallback
 import org.lwjgl.opengl.GL
 import app.marqueevr.scene.gl.GL as SceneGl
 import org.lwjgl.opengl.GL43C.*
+import org.lwjgl.openxr.XR10.XR_SESSION_STATE_FOCUSED
+import org.lwjgl.openxr.XR10.XR_SESSION_STATE_VISIBLE
 import org.lwjgl.system.MemoryUtil
 
-const val VERSION = "0.1.0"
+const val VERSION = "0.2.0"
 
 class Options(args: Array<String>) {
   private val values =
@@ -108,11 +111,17 @@ class MainWindow(private val options: Options) {
   private val app: App
   private val stage: Stage
   private var headset: Headset? = null
-  private var connectRequested = options.vr
+  private var connectRequested = false
+
+  /** The one look for a headset as the app starts, still to come. */
+  private var firstLook = options.vr
 
   /** When a running SteamVR may next pull the window into the headset. */
   private var nextAutoConnect = 0L
   private var steamVrSeen = false
+
+  /** The "just the film" switch as the last frame saw it. */
+  private var plainSeen = false
 
   /**
    * The controls card. It shows the first time the window opens without a headset, until a click
@@ -130,16 +139,19 @@ class MainWindow(private val options: Options) {
   /** The window's place and size before going full screen, or null when it isn't. */
   private var windowed: IntArray? = null
 
-  /** The "just the film" switch as last seen, and whether switching it on made the window full screen. */
-  private var plainWanted: Boolean? = null
+  /** Whether just the film was showing last frame, and whether showing it made the window full screen. */
+  private var plainWanted = false
   private var plainFilledScreen = false
 
-  /** Switching to just the film fills the monitor as well; switching back undoes only that. */
-  private fun followPlainSwitch() {
-    val wanted = app.model.plainFilm.value
+  /**
+   * Just the film fills the monitor as well, whenever it shows: switched on during a film, or a
+   * film starting with it already on (from Settings, or remembered). When it stops showing, only
+   * that is undone.
+   */
+  private fun followPlainSwitch(wanted: Boolean) {
     val before = plainWanted
     plainWanted = wanted
-    if (before == null || before == wanted) return
+    if (before == wanted) return
     if (wanted && windowed == null) {
       toggleFullScreen()
       plainFilledScreen = true
@@ -200,6 +212,8 @@ class MainWindow(private val options: Options) {
     Brand.setWindowIcon(window)
     glfwMakeContextCurrent(window)
     GL.createCapabilities()
+    // As many pictures as the monitor shows and no more, whether or not a headset is ever looked for.
+    glfwSwapInterval(1)
     SceneGl.api = LwjglGl
     app = App(options)
     stage = Stage(app.player)
@@ -210,6 +224,8 @@ class MainWindow(private val options: Options) {
     glfwSetScrollCallback(window) { _, _, y -> scroll -= y.toFloat() * 3 }
     // A right click puts the player bar away; dragging with the right button looks around instead.
     glfwSetMouseButtonCallback(window) { _, button, action, _ ->
+      // A click anywhere brings back a menu that was put away for a song.
+      if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS && app.menuHidden) app.onUi { app.music.showMenu() }
       if (button == GLFW_MOUSE_BUTTON_RIGHT) {
         if (action == GLFW_PRESS) rightDragged = 0.0
         else if (action == GLFW_RELEASE && rightDragged < 6.0) app.hideControls()
@@ -241,13 +257,21 @@ class MainWindow(private val options: Options) {
     while (!glfwWindowShouldClose(window)) {
       glfwPollEvents()
       script?.step()
+      // Just the film is for the monitor: while it is on, the app doesn't go into a headset by
+      // itself, and switching it on in a headset comes out of it. F5 still goes in when asked.
+      val onMonitor = app.model.plainFilm.value
+      if (onMonitor && !plainSeen && headset != null) disconnect("Just the film is on, so it shows on the monitor.")
+      plainSeen = onMonitor
       if (connectRequested) connect()
-      else if (options.vr) {
+      else if (firstLook) {
+        firstLook = false
+        if (!onMonitor) connect()
+      } else if (options.vr) {
         // SteamVR starting (a headset switched on or plugged in) takes the window into the headset.
         // Only its starting: leaving the headset from SteamVR's menu leaves it running.
         val running = SteamVr.running
         val ready = System.nanoTime() > nextAutoConnect
-        if (running && !steamVrSeen && headset == null && ready) connect()
+        if (running && !steamVrSeen && headset == null && ready && !onMonitor) connect()
         // A SteamVR closing is noted at once; one starting waits for the gap after a disconnect.
         if (!running || ready) steamVrSeen = running
       }
@@ -303,6 +327,7 @@ class MainWindow(private val options: Options) {
       app.sound.headset = true
       app.headsetOn.value = true
       app.plainBar = null
+      app.windowBar = null
       app.hints = null
       glfwSwapInterval(0) // The headset sets the pace.
       glfwSetWindowTitle(window, "$TITLE - ${vr.name}")
@@ -334,6 +359,7 @@ class MainWindow(private val options: Options) {
   private fun vrFrame(vr: Headset, seconds: Float) {
     vr.pollEvents()
     app.updateFocus(vr.state)
+    app.seen(vr.running && vr.state >= XR_SESSION_STATE_VISIBLE && vr.state <= XR_SESSION_STATE_FOCUSED)
     if (vr.lost) {
       // Started as a game, Exit VR ends the game: Steam and Virtual Desktop go by the app closing.
       if (vr.exiting && options.play) return glfwSetWindowShouldClose(window, true)
@@ -365,6 +391,7 @@ class MainWindow(private val options: Options) {
           stage.marked = app.marked
           stage.aim = app.aim
           stage.handle = app.handle
+          stage.grabBars = app.grabBars
         },
         draw = { projection, view, left -> stage.draw(projection, view, left, app.boards, rays) },
     )
@@ -378,6 +405,7 @@ class MainWindow(private val options: Options) {
 
   private fun windowFrame(seconds: Float) {
     val (width, height) = size()
+    app.seen(width > 0 && height > 0)
     if (width == 0 || height == 0) {
       Thread.sleep(50)
       return
@@ -386,16 +414,33 @@ class MainWindow(private val options: Options) {
     if (mouseDown() || glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) hideHints()
     stage.passthrough = false
     // Just the film: the same scene, as a flat screen in the void with the camera fitted to it.
-    followPlainSwitch()
     val playing = app.model.playing.value
     val cinema = app.model.cinema.value
-    val plainOn = PlainView.shows(app.model.plainFilm.value, playing)
+    // A view picked from the menu: full screen or a window, as asked, whatever just the film did.
+    app.viewWanted?.let { wanted ->
+      app.viewWanted = null
+      if ((wanted != ViewMode.Window) != (windowed != null)) toggleFullScreen()
+      plainFilledScreen = false
+    }
+    // Just a song's visualiser, the same way: its page where the screen is, and nothing else.
+    if (app.plainSong && (!app.songShown || headset != null)) app.plainSong = false
+    val plainSong = app.plainSong
+    val plainOn = PlainView.shows(app.model.plainFilm.value, playing) || plainSong
+    followPlainSwitch(plainOn)
+    // In a window it is a window, even with just the film switched on for the next film.
+    app.viewMode.value =
+        if (windowed == null) ViewMode.Window else if (app.model.plainFilm.value || plainSong) ViewMode.FilmFull else ViewMode.CinemaFull
     stage.update(playing, if (plainOn) PlainView.settings(cinema) else cinema, seconds)
     val plain =
-        if (plainOn) stage.placement?.let { PlainView.of(it, stage.eye.z, width.toFloat() / height) } else null
+        if (plainOn) {
+          (if (plainSong) CinemaLayout.page(PlainView.settings(cinema)) else stage.placement)
+              ?.let { PlainView.of(it, stage.eye.z, width.toFloat() / height) }
+        } else null
     app.plainBar = plain?.bottomPanel(BAR_SHAPE)?.let(::board)
+    app.windowBar = if (plain == null) windowBar(width, height) else null
     app.hints =
-        if (!hintsShown) null else plain?.middlePanel(0.62f, 0.553f)?.let(::board) ?: hintsBoard()
+        if (!hintsShown) null
+        else app.hintsCard.fitting(width, height)?.also { it.board = hintsBoard(it.panel, height, plain) }
     app.updateBoards(stage)
     val ray =
         if (plain != null) {
@@ -405,15 +450,19 @@ class MainWindow(private val options: Options) {
         } else mouseRay(width, height)
     val dragging =
         scriptDrag || glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS
-    val moving = app.moveScreen(ray.direction.takeIf { dragging }, -scroll * 0.03f)
+    // A middle-drag that starts on the menu or the player bar moves that, not the screen; and so
+    // does a plain drag of the bar under it.
+    val panelMoving = app.movePanel(ray, dragging, mouseDown() && !app.mouseBusy)
+    val onGrabBar = app.onGrabBar
+    val moving = app.moveScreen(ray.direction.takeIf { dragging && !panelMoving }, -scroll * 0.03f)
     val onPanel = app.pointable.any { it.board?.hit(ray)?.inside == true }
-    val mouseHands = if (plain != null) emptyList() else app.mouseHands(ray, mouseDown(), onPanel)
+    val mouseHands = if (plain != null) emptyList() else app.mouseHands(ray, mouseDown(), onPanel || onGrabBar)
     // The wheel resizes a floating screen, unless it's over a menu, which it scrolls.
     val wheelGrows = !moving && !onPanel && scroll != 0f && app.growScreen(-scroll * 0.03f)
     // A left click is for buttons and seats only: the player bar is the middle button's.
     // With just the film, a click on it brings the bar up as well, as in any video player.
-    app.point(ray, mouseDown() && !app.mouseBusy && mouseHands.isEmpty(), if (moving || wheelGrows) 0f else scroll, wakes = plain != null)
-    val hand = plain == null && (app.mouseOnSnacks || app.mouseBusy)
+    app.point(ray, mouseDown() && !panelMoving && !app.mouseBusy && mouseHands.isEmpty(), if (moving || wheelGrows) 0f else scroll, wakes = plain != null)
+    val hand = plain == null && (app.mouseOnSnacks || app.mouseBusy || onGrabBar)
     if (hand != cursorIsHand) {
       cursorIsHand = hand
       glfwSetCursor(window, if (hand) handCursor else 0L)
@@ -427,6 +476,7 @@ class MainWindow(private val options: Options) {
     stage.marked = app.marked
           stage.aim = app.aim
           stage.handle = maxOf(app.handle, scriptHandle)
+    stage.grabBars = app.grabBars
     scroll = 0f
 
     if (target?.width != width || target?.height != height) {
@@ -441,7 +491,8 @@ class MainWindow(private val options: Options) {
         if (plain != null) Matrix4f().translate(-eye.x, -eye.y, eye.z)
         else Matrix4f().rotateX(-pitch).rotateY(yaw + stage.facing).translate(-eye.x, -eye.y, eye.z)
     target!!.begin()
-    stage.draw(projection, view, true, app.boards, emptyList())
+    // The first is drawn last, so the menu shows through the card's round corners.
+    stage.draw(projection, view, true, listOfNotNull(app.hints) + app.boards, emptyList())
     target!!.resolveTo(framebuffer)
     glDisable(GL_FRAMEBUFFER_SRGB)
     blit(framebuffer, 0, width, height)
@@ -496,13 +547,38 @@ class MainWindow(private val options: Options) {
     if (held(GLFW_KEY_S, GLFW_KEY_DOWN, GLFW_KEY_KP_2)) pitch = (pitch - turn).coerceIn(-1.5f, 1.5f)
   }
 
-  /** The controls card, a little below the middle of the view and facing it. */
-  private fun hintsBoard(): Board {
+  /**
+   * The controls card, in the middle of the view and facing it, close enough to be in front of
+   * everything. Each pixel of [card] covers one of the window's, which is [height] of them high.
+   */
+  private fun hintsBoard(card: Surface, height: Int, plain: PlainView?): Board {
+    val away = 0.3f
+    val pixel = 2 * away * (plain?.tan ?: tan(FOV / 2)) / height
+    if (plain != null) {
+      val centre = Vector3f(plain.eye.x, plain.eye.y, plain.eye.z + away)
+      return Board(centre, card.width * pixel, card.height * pixel)
+    }
     val turn = yaw + stage.facing
     val forward = Vector3f(0f, 0f, 1f).rotateX(-pitch).rotateY(turn)
-    val down = Vector3f(0f, -1f, 0f).rotateX(-pitch).rotateY(turn)
-    val centre = Vector3f(stage.eye).add(scriptStep).fma(1.1f, forward).fma(0.08f, down)
-    return Board(centre, 0.62f, 0.553f, -pitch, turn)
+    val centre = Vector3f(stage.eye).add(scriptStep).fma(away, forward)
+    return Board(centre, card.width * pixel, card.height * pixel, -pitch, turn)
+  }
+
+  /**
+   * The player bar in the window's view of the cinema: along the bottom of the view and facing
+   * it, wherever the mouse has turned it, as it is with just the film.
+   */
+  private fun windowBar(width: Int, height: Int): Board {
+    val away = 0.4f
+    val half = away * tan(FOV / 2)
+    // Short enough, and high enough, for the bar under it that moves it.
+    val across = minOf(2 * half * width / height * 0.8f, 2 * half * 0.89f * BAR_SHAPE)
+    val tall = across / BAR_SHAPE
+    val turn = yaw + stage.facing
+    val forward = Vector3f(0f, 0f, 1f).rotateX(-pitch).rotateY(turn)
+    val up = Vector3f(0f, 1f, 0f).rotateX(-pitch).rotateY(turn)
+    val centre = Vector3f(stage.eye).add(scriptStep).fma(away, forward).fma(tall / 2 - half * 0.87f, up)
+    return Board(centre, across, tall, -pitch, turn)
   }
 
   private fun toggleFullScreen() {
@@ -532,12 +608,11 @@ class MainWindow(private val options: Options) {
   private fun searching() =
       app.model.playing.value == null && app.model.browse.value.route is Route.Search
 
-  /** A text box in StormAmp's page is in use: the keyboard types there. */
-  private fun inStormAmp() =
-      app.model.playing.value == null && app.stormAmp.state.value.showing != null && app.stormAmpTyping.value
+  /** StormAmp's search is open in the menu: the keyboard types there. */
+  private fun inMusic() = app.musicTyping
 
   fun typed(text: String) {
-    if (inStormAmp()) app.typeInStormAmp(text)
+    if (inMusic()) app.onUi { app.music.type(text) }
     else if (searching()) app.onUi { type(app.model, text) }
     else if (joining()) app.onUi { app.together.type(text) }
   }
@@ -546,7 +621,7 @@ class MainWindow(private val options: Options) {
       app.model.playing.value == null && app.model.browse.value.route is Route.Together &&
           app.together.state.value.mode == RoomMode.Off
 
-  private fun typing() = searching() || joining() || inStormAmp()
+  private fun typing() = searching() || joining() || inMusic()
 
   fun key(key: Int) {
     if (key != GLFW_KEY_F1) hideHints()
@@ -556,20 +631,27 @@ class MainWindow(private val options: Options) {
       GLFW_KEY_F11 -> if (headset != null) headset?.recentre() else toggleFullScreen()
       GLFW_KEY_ENTER ->
           if (glfwGetKey(window, GLFW_KEY_LEFT_ALT) == GLFW_PRESS) toggleFullScreen()
-          else if (inStormAmp()) app.enterInStormAmp()
       GLFW_KEY_HOME -> {
         headset?.recentre()
         look(0f, 0f)
+        app.resetPanels()
       }
-      // Just the film, filling the monitor, and back to the cinema. Not in a headset.
+      // Just the film, filling the monitor, and back to the cinema. In a headset it comes out to the monitor.
       GLFW_KEY_F ->
-          if (!typing() && headset == null) app.onUi { app.model.setPlainFilm(!app.model.plainFilm.value) }
+          if (!typing()) {
+            // With a song on, it is the song's visualiser that fills the window.
+            if (app.songShown && headset == null) app.plainSong = !app.plainSong
+            else app.onUi { app.model.setPlainFilm(!app.model.plainFilm.value) }
+          }
+      // As in StormAmp's own full screen: the arrows change the visualiser.
+      GLFW_KEY_LEFT -> if (app.plainSong) app.onUi { app.music.vizPrevious() }
+      GLFW_KEY_RIGHT -> if (app.plainSong) app.onUi { app.music.vizNext() }
       GLFW_KEY_T -> if (!typing() && app.plainBar == null) app.pick(popcorn = false)
       GLFW_KEY_P -> if (!typing() && app.plainBar == null) app.pick(popcorn = true)
       GLFW_KEY_M -> if (!typing() && app.together.active) app.onUi { app.together.setMic(!app.together.state.value.mic) }
-      GLFW_KEY_ESCAPE -> app.back()
+      GLFW_KEY_ESCAPE -> app.escape()
       GLFW_KEY_BACKSPACE ->
-          if (inStormAmp()) app.eraseInStormAmp()
+          if (inMusic()) app.onUi { app.music.erase() }
           else if (searching()) app.onUi { erase(app.model) } else if (joining()) app.onUi { app.together.erase() }
       GLFW_KEY_SPACE -> app.togglePlaying()
       // The arrows look around, so skipping is on J and L, as on many video players.
@@ -592,6 +674,8 @@ class MainWindow(private val options: Options) {
     pitch = Math.toRadians(pitchDegrees.toDouble()).toFloat()
   }
 
+  fun resizeWindow(width: Int, height: Int) = glfwSetWindowSize(window, width, height)
+
   fun scrollBy(amount: Float) {
     scroll += amount
   }
@@ -601,6 +685,8 @@ class MainWindow(private val options: Options) {
   fun together(action: (Together) -> Unit) = app.onUi { action(app.together) }
 
   fun stormAmp(action: (app.marqueevr.stormamp.StormAmpLink) -> Unit) = app.onUi { action(app.stormAmp) }
+
+  fun music(action: (app.marqueevr.stormamp.Music) -> Unit) = app.onUi { action(app.music) }
 
   fun roomCode(): String = app.together.state.value.code
 

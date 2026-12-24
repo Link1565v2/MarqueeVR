@@ -56,7 +56,7 @@ void main() {
   vGloss = paint.a >= 0.7 ? paint.a : 0.0;
   if (vGloss == 0.0) {
     vShine += reflections(
-        emissive, position, normal, toEye, paint.a, paint.rgb, baked, screen, params, 0.55);
+        emissive, position, normal, toEye, paint.a, paint.rgb, baked, screen, params, 0.55, 0.0);
   }
 
   gl_Position = getClipFromWorld() * world;

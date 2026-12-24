@@ -14,8 +14,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("StormLight setup")]
 [assembly: AssemblyProduct("StormLight")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.2.0.0")]
+[assembly: AssemblyFileVersion("0.2.0.0")]
 
 static class Setup {
   public const string Name = "StormLight";
@@ -24,7 +24,7 @@ static class Setup {
   /** The program setup installs, and its name before: an update finds the old one and takes it away. */
   public const string Exe = "StormLight.exe";
   public const string OldExe = "MarqueeVR.exe";
-  public const string Version = "0.1.0";
+  public const string Version = "0.2.0";
   public const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MarqueeVR";
   public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
   /**
@@ -73,8 +73,30 @@ static class Setup {
       }
       return 0;
     }
+    if (StartedAgainOutside(self)) return 0;
     Application.Run(new SetupForm());
     return 0;
+  }
+
+  /**
+   * Started by an app with a private copy of AppData, setup starts itself again from the desktop,
+   * so that it, StormLight and Steam after it all use the real one. True if it did.
+   */
+  static bool StartedAgainOutside(string self) {
+    if (!PrivateAppData.Here) return false;
+    // Only once: if the new one finds itself in the same place, it carries on there.
+    string mark = Path.Combine(Path.GetTempPath(), "StormLight-setup-again");
+    try {
+      if (File.Exists(mark) && DateTime.UtcNow - File.GetLastWriteTimeUtc(mark) < TimeSpan.FromSeconds(20)) {
+        File.Delete(mark);
+        return false;
+      }
+      File.WriteAllText(mark, "");
+      PrivateAppData.StartOutside(self);
+      return true;
+    } catch (Exception) {
+      return false;
+    }
   }
 
   /** Stops StormLight if it's running from [folder], so its files can be replaced or removed. */

@@ -11,6 +11,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -22,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.marqueevr.AppModel
 import app.marqueevr.cinema.PadAction
+import app.marqueevr.cinema.PanelMove
 import app.marqueevr.cinema.SeatPick
 import app.marqueevr.cinema.PullRound
 import app.marqueevr.scene.HandInput
@@ -41,13 +44,16 @@ import app.marqueevr.party.HandState
 import app.marqueevr.party.Head
 import app.marqueevr.party.Together
 import app.marqueevr.scene.Board
+import app.marqueevr.scene.PanelBars
 import app.marqueevr.scene.PointerKind
 import app.marqueevr.scene.Ray
 import app.marqueevr.scene.SceneBoard
 import app.marqueevr.scene.Stage
+import app.marqueevr.stormamp.Music
 import app.marqueevr.stormamp.StormAmpLink
 import app.marqueevr.ui.BrowsePanel
 import app.marqueevr.ui.ControlsPanel
+import app.marqueevr.ui.MusicScreen
 import androidx.annotation.OptIn
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.util.UnstableApi
@@ -60,8 +66,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.joml.Quaternionf
 import org.joml.Vector3f
@@ -99,28 +103,34 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
           model::plexAccountToken,
           model::accountName,
           { model.serverId },
-          "Marquee VR on ${android.os.Build.MODEL}",
-          ::questStormAmpCookie,
+          "StormLight on ${android.os.Build.MODEL}",
       )
+  /** StormAmp in the menu, and its songs. Made here, on the main thread, once. */
+  private val music = Music(scope, model, stormAmp)
   private val voice = VoiceIo(together) { activity.runOnUiThread { together.setMic(false) } }
 
   init {
-    // Signing out of Plex leaves nothing of that person's behind: StormAmp sign-ins, the room, the page's storage.
+    // Signing out of Plex leaves nothing of that person's behind: StormAmp sign-ins, the room.
     model.onSignOut {
       stormAmp.disconnectAll()
       together.leave()
-      android.webkit.WebStorage.getInstance().deleteAllData()
     }
-    // A film starting puts StormAmp away, which closes its page, so its music stops.
-    scope.launch { model.playing.map { it != null }.distinctUntilChanged().collect { if (it) stormAmp.hide() } }
   }
 
   private val panels: List<PanelDisplay>
   val boards: List<SceneBoard>
 
-  /** The boards a pointer can click: the menu, the player bar and StormAmp's page. */
+  /** The boards a pointer can click: the menu and the player bar. The song on the big screen is only looked at. */
   val pointable: List<SceneBoard>
-    get() = listOf(boards[0], boards[1], boards[3])
+    get() = listOf(boards[0], boards[1])
+
+  /** The bars under the menu and the player bar that move them. */
+  private val bars =
+      PreferenceStore(activity.applicationContext).let { store ->
+        PanelBars(PanelMove(store::get) { key, value -> onUi { store.set(key, value) } })
+      }
+  val grabBars
+    get() = bars.shown
 
   @Volatile private var subtitleShown = false
 
@@ -130,8 +140,8 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
             PanelDisplay(activity, 1280, 800, 1.5f, copy) { Browse() },
             PanelDisplay(activity, 1056, 653, 1.5f, copy) { Controls() },
             PanelDisplay(activity, 1280, 720, 1f, copy) { Subtitles() },
-            // 16:10, the page and the strip along its bottom.
-            PanelDisplay(activity, 1280, 800, 1.5f, copy) { QuestUi(model) { StormAmpScreen(stormAmp) } },
+            // 16:10, the song playing, on the big screen.
+            PanelDisplay(activity, 1280, 800, 1.5f, copy) { QuestUi(model) { MusicScreen(music) { VizPage(music, seen) } } },
         )
     boards = panels.map(::SceneBoard)
     scope.launch {
@@ -184,7 +194,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
   private fun Browse() =
       QuestUi(model) {
         val places by environments.collectAsState()
-        BrowsePanel(model, places, together, keyboard = true, stormAmp = stormAmp)
+        BrowsePanel(model, places, together, keyboard = true, stormAmp = stormAmp, music = music)
       }
 
   @Composable
@@ -241,14 +251,15 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
 
     val eye = stage.eye
     val (browse, controls, subtitles) = boards
-    val stormAmpShown = playing == null && stormAmp.state.value.showing != null
-    // The screen's frame and curtains fit the page while it shows (Stage.page).
-    val page = if (stormAmpShown) CinemaLayout.page(model.cinema.value) else null
+    val musicShown = playing == null && music.onScreen
+    // The screen's frame and curtains fit the song's picture while it shows (Stage.page).
+    val page = if (musicShown) CinemaLayout.page(model.cinema.value) else null
     stage.page = page
     boards[3].board =
         page?.let { Board(Vector3f(it.x, it.y, it.z), it.width, it.height, -toRadians(it.pitch), toRadians(it.yaw)) }
+    // The menu stays while a song plays: it is where the song is picked and controlled (unless put away there).
     browse.board =
-        if (playing == null && !stormAmpShown) {
+        if (playing == null && !(musicShown && music.state.value.menuHidden)) {
           val cinema = model.cinema.value
           val place = CinemaLayout.panels(cinema)
           val at = CinemaLayout.turn(cinema, place.menu)
@@ -265,6 +276,9 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
           val yaw = toRadians(yawDegrees)
           Board(Vector3f(eye).add(at.x, at.y, at.z), 0.8f * place.trayScale, 0.495f * place.trayScale, TILT - pitch, yaw)
         } else null
+    // Each where the viewer has moved it to, by the bar under it.
+    browse.board = bars.place(0, browse.board, eye)
+    controls.board = bars.place(1, controls.board, eye)
     subtitles.board = if (playing != null && subtitleShown) subtitleBoard(stage) else null
     for (item in boards) {
       item.panel.visible = item.board != null
@@ -379,6 +393,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
   /** Shows or hides the player bar, as a middle click does with the mouse. */
   fun togglePlayerBar() {
     if (model.playing.value != null) showControls(!controlsVisible)
+    else if (music.onScreen) onUi { music.toggleMenu() }
   }
 
   /** Puts the player bar away, as a right click does with the mouse. */
@@ -406,10 +421,9 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
     if (hideAim()) return
     if (model.playing.value != null) {
       if (controlsVisible) showControls(false)
-    } else if (stormAmp.state.value.showing != null) {
-      onUi { stormAmp.hide() }
     } else {
-      onUi { model.back() }
+      // A menu put away for a song comes back first; then StormAmp's part of it goes back a page of its own.
+      onUi { if (!music.showMenu() && !music.back()) model.back() }
     }
   }
 
@@ -484,6 +498,12 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
     }
     target = found?.first
     if (found == null) {
+      // On the bar under a menu, which moves it: nothing behind that counts.
+      bars.at(ray)?.let { (_, distance) ->
+        seats.away()
+        aim = null
+        return distance
+      }
       if (aimAtChair(ray, clicked)) return null
       if (clicked && wakes) wake()
       return null
@@ -509,7 +529,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
     return hit.distance
   }
 
-  /** A developer check: a click at [u], [v] on panel [index] (0 the menu, 1 the player bar, 2 StormAmp), as a controller would send it. */
+  /** A developer check: a click at [u], [v] on panel [index] (0 the menu, 1 the player bar), as a controller would send it. */
   fun testClick(index: Int, u: Float, v: Float) {
     val panel = pointable.getOrNull(index)?.panel ?: return
     onUi {
@@ -666,7 +686,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
     if (!down && !playing && since != 0L && now - since < BACK_TAP) back()
   }
 
-  /** Locked hands do nothing but press what is on a menu, as in the Meta version. */
+  /** Locked hands do nothing but pick up and throw snacks, as in the Meta version. */
   private fun lockHands(lock: Boolean, now: Long) {
     model.setHandsLocked(lock)
     // The bar going away, or coming up, shows that it took.
@@ -719,8 +739,9 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
         pinches[i] =
             when {
               grabs[i] -> Pinch.Spent
-              panelsAt(ray).isNotEmpty() -> Pinch.Panel
+              // (Locked hands press nothing on a menu either: only snacks are theirs.)
               locked -> Pinch.Spent
+              panelsAt(ray).isNotEmpty() -> Pinch.Panel
               handleAim(ray) == 2 -> Pinch.Bar
               else -> Pinch.Pending
             }
@@ -728,7 +749,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
         if (pinches[i] == Pinch.Pending) seats.press(System.nanoTime() / 1_000_000, same = i == activeHand)
       }
       if (grabs[i] && pinches[i] == Pinch.Pending) pinches[i] = Pinch.Spent
-      if (locked && pinches[i] != Pinch.Panel) pinches[i] = Pinch.Spent
+      if (locked) pinches[i] = Pinch.Spent
       if (hand.select && spread == null && (pinches[i] == Pinch.Pending || pinches[i] == Pinch.Turning)) {
         val other = headset.input[1 - i]
         if (!(other.bare && other.select)) pullRound(headset, i, at)
@@ -757,6 +778,12 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
     val now = System.nanoTime()
     headset.pads = model.pads.value
     var scroll = 0f
+    // A trigger, pinch or grip that starts on the bar under the menu or the player bar moves that.
+    bars.hands(headset.input, seconds, locked = model.handsLocked.value)
+    bars.hand?.let {
+      activeHand = headset.input.indexOf(it)
+      lastActivity = now
+    }
     val taps = bareHands(headset)
     // Only a grip that starts on the bar under the screen takes hold of the screen.
     val gripping = headset.input.find { it.grip && it.ray != null }
@@ -786,6 +813,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
       if (hand.back && backSince[i] != 0L && now - backSince[i] > HOLD) {
         backSince[i] = 0L // Held, so releasing it does nothing more.
         headset.recentre()
+        bars.move.reset()
       }
       if (moving && hand === holding) return@forEachIndexed // Its stick resizes the screen.
       if (hand.bare && !model.handsLocked.value && (hand.select || hand.back)) handBeamUntil = now + HAND_BEAM
@@ -794,13 +822,17 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
       if (hand.pressed and PadAction.PlayPause.bit != 0) togglePlaying()
       if (hand.pressed and PadAction.SkipBack.bit != 0) seek(-10_000)
       if (hand.pressed and PadAction.SkipAhead.bit != 0) seek(30_000)
-      if (hand.pressed and PadAction.Recentre.bit != 0) headset.recentre()
+      if (hand.pressed and PadAction.Recentre.bit != 0) {
+        headset.recentre()
+        bars.move.reset()
+      }
       nudge(headset, i, hand, now)
       if (target != null && abs(hand.y) > 0.25f && abs(hand.y) > abs(hand.x)) scroll -= hand.y * seconds * 14
     }
     val preferred = headset.input[activeHand]
     val hand = if (preferred.ray != null) preferred else headset.input[1 - activeHand]
-    handle = if (moving) 2 else handleAim(hand.ray)
+    bars.hovered = hand.ray?.let { bars.at(it)?.first }
+    handle = if (moving) 2 else if (bars.hand != null) 0 else handleAim(hand.ray)
     val ray = hand.ray ?: return emptyList()
     val shown = if (preferred.ray != null) activeHand else 1 - activeHand
     // On a panel a bare hand presses at once; elsewhere (seats) its pinch counts once it is let go.
@@ -812,8 +844,17 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
     return listOf(ray to (distance ?: 5f))
   }
 
+  /** Whether the viewer sees the app at all; not with the headset off. The main thread's. */
+  private var seen by mutableStateOf(true)
+  private var seenBefore = true
+
   /** Pauses while the system menu is open or the headset is off. */
   fun updateFocus(state: Int) {
+    val sees = state == XrHeadset.VISIBLE || state == XrHeadset.FOCUSED
+    if (sees != seenBefore) {
+      seenBefore = sees
+      onUi { seen = sees }
+    }
     val focused = state == XrHeadset.FOCUSED
     if (focused == this.focused) return
     this.focused = focused
@@ -826,8 +867,8 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
         model.setPlaying(true)
       }
       updateVoice()
-      // StormAmp's music stops with the film, and picks up where the page left it.
-      pauseStormAmpPage(!focused)
+      // A song stops too, and waits for the viewer to start it again.
+      if (!focused) music.pause()
     }
   }
 

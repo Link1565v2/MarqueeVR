@@ -46,12 +46,12 @@ StormLight is free software under the [AGPL-3.0](LICENSE): if you run a changed 
 1. Turn on developer mode for the headset in the Meta Horizon phone app.
 2. Install [SideQuest](https://sidequestvr.com/setup-howto) on your computer and connect the headset by USB. Put the
    headset on and allow USB debugging.
-3. In SideQuest, choose **Install APK file from folder** and pick `StormLight-Quest-0.1.0.apk`.
+3. In SideQuest, choose **Install APK file from folder** and pick `StormLight-Quest-0.2.0.apk`.
 4. On the headset, open the app library, filter by **Unknown sources**, and start **StormLight**.
 
 ### Other standalone headsets (early)
 
-`StormLight-OpenXR-0.1.0.apk` is a second Android version that uses standard OpenXR instead of Meta's SDK, so it can run
+`StormLight-OpenXR-0.2.0.apk` is a second Android version that uses standard OpenXR instead of Meta's SDK, so it can run
 on other standalone headsets with an OpenXR runtime, such as Pico or Android XR headsets. It draws the same cinemas as
 the PC version and installs beside the Meta version as **StormLight (OpenXR)**. It's early: it plays films on a Quest 2 at full frame
 rate, but hasn't been tried on another headset. On a Quest, use the Meta version. Bare hands work where the headset
@@ -60,7 +60,7 @@ resize a floating screen. If a film's picture doesn't show, switch **Sharper pic
 
 ### Phones and tablets (early)
 
-`StormLight-Phone-0.1.0.apk` is for someone with no headset and no PC: an Android phone or tablet (Android 10 or newer).
+`StormLight-Phone-0.2.0.apk` is for someone with no headset and no PC: an Android phone or tablet (Android 10 or newer).
 It installs as **StormLight**, beside the headset versions. There is no cinema in it: the menus are the same ones, laid out
 for a small screen, and a film fills the screen, turned sideways. Tap the film to show or hide the player bar, which has
 seeking, skipping, quality, and the audio and subtitle choices; the back button stops the film. Sign in with the code
@@ -78,7 +78,7 @@ side, and HDR films haven't been tried (if one looks wrong, switch **Convert HDR
 
 ## Install on PC
 
-1. Run `StormLight-Setup-0.1.0.exe`. It installs for your Windows user only (no administrator needed), into
+1. Run `StormLight-Setup-0.2.0.exe`. It installs for your Windows user only (no administrator needed), into
    `%LOCALAPPDATA%\Programs\StormLight` unless you choose somewhere else. Windows may say it "protected your PC"
    because the setup isn't signed: choose **More info**, then **Run anyway**.
 2. For the Index, start SteamVR and make it the active OpenXR runtime (SteamVR settings > OpenXR).
@@ -112,26 +112,32 @@ in the tray icon's menu.
 | T or P | Pick up a tomato or popcorn; click to throw it where you point |
 | Esc | Show or hide the player bar, or go back |
 | Space, J, L | Play or pause, skip back 10 seconds or ahead 30 |
-| Middle-drag, wheel | Move and resize a floating screen |
+| Drag the bar under the menu or the player bar | Move it; Home puts it back |
+| Middle-drag | Move the menu, the player bar or a floating screen; Home puts the menu and bar back |
+| Wheel | Resize a floating screen, or scroll a menu |
 | M | Mute or unmute your microphone in a room |
 | F | Just the film, full screen, with no cinema around it; F again for the cinema |
-| F11 or Alt+Enter | Full screen; Home looks straight ahead |
+| F11 or Alt+Enter | Full screen; Home looks straight ahead again |
 | F5 | Look for a VR headset after all |
 | F1 | Show or hide the controls card, which also appears the first time |
 
-**Just the film.** To watch like in any video player, press **F** during a film, or the full-screen button on the
-player bar (beside the arrow that hides the bar). The film fills the monitor, with black bars where its shape
+**Just the film.** To watch like in any video player, turn on **Settings > Just the film: full screen with no
+cinema** before starting one, or during a film press **F**. The **Full screen** button on the player bar, and the
+**Full screen** row in the main menu, open a little menu of three: full screen cinema, full screen with just the film,
+and exit full screen. The film fills the monitor, with black bars where its shape
 differs, and the window goes full screen if it wasn't. The player bar, seeking, subtitles and the audio and
 subtitle choices work as before: click the film or middle-click for the bar, right-click or Esc to put it away.
-F or the same button brings the cinema back, and the choice is remembered for the next film. The menus still
+F, the same button (now **Back to the cinema (F)**) or the Settings row brings the cinema back, and the choice is
+remembered for the next film. The menus still
 open in the cinema, 180° and 360° films stay as they are, and seats, snacks and moving the screen wait until the
-cinema is back. In a room, friends still see you in your seat. This is for the monitor only: in a headset the
-button isn't offered.
+cinema is back. In a room, friends still see you in your seat. This is for the monitor: while it is on, StormLight stays
+on the monitor instead of going into a VR headset by itself (F5 still goes in), and switching it on from inside a
+headset, with F or in Settings, brings the picture out to the monitor.
 
 The microphone and speakers are Windows' default ones.
 
 To remove it, use **Installed apps** in Windows Settings. Your Plex sign-in and settings stay in
-`%APPDATA%\MarqueeVR` in case you install it again. `StormLight-PC-0.1.0.zip` is the same app without an installer:
+`%APPDATA%\MarqueeVR` in case you install it again. `StormLight-PC-0.2.0.zip` is the same app without an installer:
 unzip it and run `StormLight.exe`.
 
 ### From Steam or Virtual Desktop
@@ -165,7 +171,7 @@ The player bar hides by itself after 6 seconds; **Settings › Player bar** chan
 | --- | --- | --- |
 | Select | Trigger | Left click |
 | Show the player bar | A or X (hand tracking: pinch with the middle finger, again to hide it) | Middle click (again to hide it) |
-| Lock bare hands, so gestures do nothing | Hold a middle-finger pinch for a second, again to unlock. Or Hand gestures in the settings. Menus can still be pressed, and snacks picked up and thrown | |
+| Lock bare hands, so gestures do nothing | Hold a middle-finger pinch for a second, again to unlock. Or Hand gestures in the settings. Nothing on the menus is pressed while locked; snacks can still be picked up and thrown | |
 | Hide the jump line, then the player bar, or go back | B or Y, or the arrow next to the × | Right click, Esc, or the arrow |
 | Play or pause | Button on the player bar | Space |
 | Back 10 s, forward 30 s | Buttons on the player bar | Left, right |
@@ -173,6 +179,7 @@ The player bar hides by itself after 6 seconds; **Settings › Player bar** chan
 | Turn the view a little | Stick left or right (10 degrees a push). Bare hands: swipe your thumb left or right along your index finger, or pinch at nothing and pull sideways | W A S D, or the arrow keys |
 | Look a little higher or lower | Left stick up or down: a floating screen tilts. On PC the whole cinema tilts too (the Quest can't tilt a cinema). Over a menu it scrolls instead | W S, or up and down |
 | Sit a little higher or lower | Right stick up or down | - |
+| Move the menu or the player bar | Point at the bar under it, hold the trigger or grip (bare hands: pinch) and point. Stick up or down meanwhile pushes it away or pulls it closer. Facing the screen again puts it back | Drag the bar under it; Home puts it back |
 | Move the screen (Black void, Passthrough) | Point at the bar under the screen, hold the grip and point | Drag with the middle button |
 | Resize the screen (Black void, Passthrough) | While holding the bar, stick up or down. Or "Screen size" on the player bar | The wheel, or "Screen size" on the player bar |
 | Sit somewhere else (cinemas) | Point at a seat until it's marked, then trigger (the first pull brings the mark back when it has rested). Bare hands: pinch and hold, point, let go; or a quick pinch on a marked seat. Or Front, Middle, Back in the settings | Point and click |
@@ -352,7 +359,7 @@ is set in Impact, which comes with Windows). Change the SVG, run it again, and b
 ### The Windows setup
 
 After `.\gradlew :desktop:packageApp`, run `desktop\installer\make-setup.ps1`. It builds `StormLight.exe` and
-`dist\StormLight-Setup-0.1.0.exe` with the C# compiler that comes with Windows, so nothing else is needed.
+`dist\StormLight-Setup-0.2.0.exe` with the C# compiler that comes with Windows, so nothing else is needed.
 
 ## Other people's work
 

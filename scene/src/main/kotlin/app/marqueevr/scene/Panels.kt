@@ -16,6 +16,21 @@ interface Surface {
   fun pointer(type: PointerKind, u: Float, v: Float, pressed: Boolean, scroll: Float = 0f)
 }
 
+/**
+ * A layer of the headset's own that shows the film behind the scene, filled straight from the player.
+ * Called on the graphics thread.
+ */
+interface FilmLayer {
+  /**
+   * Shows the film at [place], [width] by [height], taking its newest picture when [fresh]. False when
+   * the layer can't: the scene then shows the film itself.
+   */
+  fun show(place: app.marqueevr.cinema.ScreenPlacement, width: Int, height: Int, fresh: Boolean): Boolean
+
+  /** Draws the same picture, small, into [framebuffer], stored as it is: the light it throws on the room. */
+  fun small(framebuffer: Int, width: Int, height: Int)
+}
+
 /** Where the film's pictures come from. Called on the graphics thread. */
 interface VideoSource {
   fun hasNewFrame(): Boolean
