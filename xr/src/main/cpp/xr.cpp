@@ -2,7 +2,8 @@
 // It mirrors desktop/Headset.kt. The Kotlin side (XrHeadset.kt) does the maths and the drawing;
 // this side owns the OpenXR session, the EGL context and the eye pictures.
 //
-// Everything here runs on the graphics thread, the one that called create().
+// Everything here runs on the graphics thread, the one that called create(), but for loadModel, which
+// XrHeadset.kt calls from a thread of its own and waits for before destroy().
 
 #include <jni.h>
 #include <EGL/egl.h>
@@ -22,7 +23,7 @@
 #include <string>
 #include <vector>
 
-#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "MarqueeXr", __VA_ARGS__)
+#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "StormLightXr", __VA_ARGS__)
 
 namespace {
 
@@ -40,6 +41,8 @@ struct Eye {
 struct Hand {
   XrPath path = XR_NULL_PATH;
   XrSpace aim = XR_NULL_HANDLE;
+  // Where the controller is held, which is where the headset's model of it belongs.
+  XrSpace grip = XR_NULL_HANDLE;
   // A hand without a controller, for headsets that can see it.
   XrHandTrackerEXT tracker = XR_NULL_HANDLE;
   bool pinch = false;
@@ -103,7 +106,7 @@ struct State {
   GLuint depths = 0;
   Hand hands[2];
   XrActionSet actions = XR_NULL_HANDLE;
-  XrAction aim = XR_NULL_HANDLE, stick = XR_NULL_HANDLE;
+  XrAction aim = XR_NULL_HANDLE, held = XR_NULL_HANDLE, stick = XR_NULL_HANDLE;
   // Trigger, grip, lower, upper, stick press: PadButton's order. What each does is Kotlin's to say.
   XrAction buttons[5] = {};
   // The controller layouts beyond the standard ones that this headset knows.
@@ -119,6 +122,9 @@ struct State {
   XrVector3f headAt{0, 0, 0};
   XrTime nextTrackerTry = 0;
   PFN_xrLocateHandJointsEXT findJoints = nullptr;
+  // The headset's own models of its controllers, and whether another controller may be in use now.
+  bool renderModels = false;
+  bool controllersChanged = false;
   bool refreshRate = false;
   bool performance = false;
   Film film;
@@ -197,6 +203,7 @@ bool createInstance(JNIEnv* env, jobject activity) {
   xr.handAim = xr.handTracking && want(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
   xr.handMesh = xr.handTracking && want(XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME);
   xr.swipes = xr.handProfile && want(XR_META_HAND_TRACKING_MICROGESTURES_EXTENSION_NAME);
+  xr.renderModels = want(XR_FB_RENDER_MODEL_EXTENSION_NAME);
   xr.refreshRate = want(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
   xr.performance = want(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
   xr.film.cylinders = want(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
@@ -229,9 +236,13 @@ bool findSystem() {
   XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES};
   XrSystemHandTrackingPropertiesEXT seesHands{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
   if (xr.handTracking) properties.next = &seesHands;
+  XrSystemRenderModelPropertiesFB hasModels{XR_TYPE_SYSTEM_RENDER_MODEL_PROPERTIES_FB};
+  hasModels.next = properties.next;
+  if (xr.renderModels) properties.next = &hasModels;
   xrGetSystemProperties(xr.instance, xr.system, &properties);
   xr.name = properties.systemName;
   xr.handTracking = xr.handTracking && seesHands.supportsHandTracking;
+  xr.renderModels = xr.renderModels && hasModels.supportsRenderModelLoading;
   xr.film.maxWidth = static_cast<int>(properties.graphicsProperties.maxSwapchainImageWidth);
   xr.film.maxHeight = static_cast<int>(properties.graphicsProperties.maxSwapchainImageHeight);
   uint32_t count = 0;
@@ -497,6 +508,11 @@ bool suggest(const char* profile, std::initializer_list<Binding> inputs) {
     bindings.push_back({b.action, path(("/user/hand/right/input/" + right).c_str())});
   }
   XrInteractionProfileSuggestedBinding info{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+  // Every controller layout has this one; bare hands are drawn from their joints instead.
+  if (strcmp(profile, "ext/hand_interaction_ext") != 0) {
+    bindings.push_back({xr.held, path("/user/hand/left/input/grip/pose")});
+    bindings.push_back({xr.held, path("/user/hand/right/input/grip/pose")});
+  }
   info.interactionProfile = path((std::string("/interaction_profiles/") + profile).c_str());
   info.countSuggestedBindings = static_cast<uint32_t>(bindings.size());
   info.suggestedBindings = bindings.data();
@@ -513,6 +529,7 @@ bool createActions() {
   xr.hands[0].path = path("/user/hand/left");
   xr.hands[1].path = path("/user/hand/right");
   xr.aim = action("aim", "Point", XR_ACTION_TYPE_POSE_INPUT);
+  xr.held = action("held", "Where it is held", XR_ACTION_TYPE_POSE_INPUT);
   XrAction select = action("select", "Trigger", XR_ACTION_TYPE_BOOLEAN_INPUT);
   XrAction grip = action("grip", "Grip", XR_ACTION_TYPE_BOOLEAN_INPUT);
   XrAction main = action("main", "Lower button", XR_ACTION_TYPE_BOOLEAN_INPUT);
@@ -572,6 +589,8 @@ bool createActions() {
     space.subactionPath = hand.path;
     space.poseInActionSpace.orientation.w = 1;
     if (failed(xrCreateActionSpace(xr.session, &space, &hand.aim), "track the controllers")) return false;
+    space.action = xr.held;
+    if (failed(xrCreateActionSpace(xr.session, &space, &hand.grip), "track the controllers")) return false;
   }
   return true;
 }
@@ -898,11 +917,13 @@ float button(bool live, XrAction action, XrPath hand) {
 //   them), stick x, stick y, 0 or for a bare hand 1 + its thumb
 //   gestures (left 1, right 2, forward 4, back 8, tap 16)
 //   56 + 104 * hand: a bare hand's 26 joints, each a position and a radius
-static constexpr int FRAME_SIZE = 56 + 2 * 4 * XR_HAND_JOINT_COUNT_EXT;
+//   264 + 8 * hand: valid, pose of the held controller (7)
+static constexpr int GRIPS = 56 + 2 * 4 * XR_HAND_JOINT_COUNT_EXT;
+static constexpr int FRAME_SIZE = GRIPS + 2 * 8;
 
 extern "C" {
 
-JNIEXPORT jstring JNICALL Java_app_marqueevr_xr_XrNative_create(JNIEnv* env, jclass, jobject activity) {
+JNIEXPORT jstring JNICALL Java_app_stormlight_xr_XrNative_create(JNIEnv* env, jclass, jobject activity) {
   // One headset at a time: starting over the top of a session still in use would leave two
   // threads driving it, and the first to finish would pull it out from under the other.
   if (xr.instance != XR_NULL_HANDLE || xr.activity != nullptr)
@@ -919,20 +940,20 @@ JNIEXPORT jstring JNICALL Java_app_marqueevr_xr_XrNative_create(JNIEnv* env, jcl
   return env->NewStringUTF(xr.error.empty() ? "The VR system could not start." : xr.error.c_str());
 }
 
-JNIEXPORT jintArray JNICALL Java_app_marqueevr_xr_XrNative_info(JNIEnv* env, jclass) {
+JNIEXPORT jintArray JNICALL Java_app_stormlight_xr_XrNative_info(JNIEnv* env, jclass) {
   jint values[6] = {xr.eyes[0].width, xr.eyes[0].height, xr.passthrough, xr.multisampled, xr.film.cylinders, xr.multiview};
   jintArray result = env->NewIntArray(6);
   env->SetIntArrayRegion(result, 0, 6, values);
   return result;
 }
 
-JNIEXPORT jstring JNICALL Java_app_marqueevr_xr_XrNative_name(JNIEnv* env, jclass) {
+JNIEXPORT jstring JNICALL Java_app_stormlight_xr_XrNative_name(JNIEnv* env, jclass) {
   return env->NewStringUTF(xr.name.c_str());
 }
 
-// Returns running (bit 0), lost (bit 1), recentred since last asked (bit 2), and the session state
-// from bit 8.
-JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_poll(JNIEnv*, jclass) {
+// Returns running (bit 0), lost (bit 1), recentred since last asked (bit 2), other controllers since
+// last asked (bit 3), and the session state from bit 8.
+JNIEXPORT jint JNICALL Java_app_stormlight_xr_XrNative_poll(JNIEnv*, jclass) {
   XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
   while (xrPollEvent(xr.instance, &event) == XR_SUCCESS) {
     switch (event.type) {
@@ -946,6 +967,9 @@ JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_poll(JNIEnv*, jclass) {
       case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
         xr.recentred = true;
         break;
+      case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
+        xr.controllersChanged = true;
+        break;
       default:
         break;
     }
@@ -953,10 +977,12 @@ JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_poll(JNIEnv*, jclass) {
   }
   int recentred = xr.recentred ? 4 : 0;
   xr.recentred = false;
-  return (xr.running ? 1 : 0) | (xr.lost ? 2 : 0) | recentred | (static_cast<int>(xr.state) << 8);
+  int changed = xr.controllersChanged ? 8 : 0;
+  xr.controllersChanged = false;
+  return (xr.running ? 1 : 0) | (xr.lost ? 2 : 0) | recentred | changed | (static_cast<int>(xr.state) << 8);
 }
 
-JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_beginFrame(JNIEnv* env, jclass, jfloatArray array) {
+JNIEXPORT jboolean JNICALL Java_app_stormlight_xr_XrNative_beginFrame(JNIEnv* env, jclass, jfloatArray array) {
   XrFrameState frame{XR_TYPE_FRAME_STATE};
   if (failed(xrWaitFrame(xr.session, nullptr, &frame), "wait for a frame")) return false;
   // (A frame dropped by the headset is still begun, and is ended as usual.)
@@ -1016,6 +1042,10 @@ JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_beginFrame(JNIEnv* env
       for (int b = 0; b < 5; b++)
         if (button(live, xr.buttons[b], hand) > 0) held |= 1 << b;
     at[8] = live ? static_cast<float>(held) : -1;
+    if (live && !bare && ::locate(xr.hands[h].grip, &pose)) {
+      out[GRIPS + 8 * h] = 1;
+      putPose(out + GRIPS + 8 * h + 1, pose);
+    }
     int swiped = 0;
     if (bare && xr.swipes)
       for (int t = 0; t < 5; t++)
@@ -1033,13 +1063,13 @@ JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_beginFrame(JNIEnv* env
 }
 
 // Images for each eye by itself, for when the drawing programs won't do both at once. Before the first frame.
-JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_separateEyes(JNIEnv*, jclass) {
+JNIEXPORT jboolean JNICALL Java_app_stormlight_xr_XrNative_separateEyes(JNIEnv*, jclass) {
   dropEyes();
   return createEach();
 }
 
 // For the developer capture: makes the picture being drawn for the left eye the one glReadPixels reads.
-JNIEXPORT void JNICALL Java_app_marqueevr_xr_XrNative_readLeft(JNIEnv*, jclass, jboolean on) {
+JNIEXPORT void JNICALL Java_app_stormlight_xr_XrNative_readLeft(JNIEnv*, jclass, jboolean on) {
   static GLuint reader = 0;
   Eye& eye = xr.eyes[0];
   if (!xr.multiview || eye.index >= eye.textures.size()) return;
@@ -1054,7 +1084,7 @@ JNIEXPORT void JNICALL Java_app_marqueevr_xr_XrNative_readLeft(JNIEnv*, jclass, 
 }
 
 // Gets the next picture of an eye (or of both, as eye 0) and returns the framebuffer that draws into it.
-JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_acquire(JNIEnv*, jclass, jint e) {
+JNIEXPORT jint JNICALL Java_app_stormlight_xr_XrNative_acquire(JNIEnv*, jclass, jint e) {
   if (e < 0 || e > 1) return -1;
   Eye& eye = xr.eyes[e];
   uint32_t index = 0;
@@ -1073,7 +1103,7 @@ JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_acquire(JNIEnv*, jclass, j
   return static_cast<jint>(eye.framebuffers[index]);
 }
 
-JNIEXPORT void JNICALL Java_app_marqueevr_xr_XrNative_release(JNIEnv*, jclass, jint e) {
+JNIEXPORT void JNICALL Java_app_stormlight_xr_XrNative_release(JNIEnv*, jclass, jint e) {
   // Drop the depth, so the chip never writes it out to memory.
   const GLenum discard[] = {GL_DEPTH_ATTACHMENT};
   glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, discard);
@@ -1081,10 +1111,66 @@ JNIEXPORT void JNICALL Java_app_marqueevr_xr_XrNative_release(JNIEnv*, jclass, j
   failed(xrReleaseSwapchainImage(xr.eyes[e].chain, nullptr), "finish a display image");
 }
 
+// The headset's own model of the controller in hand [h], as a binary glTF file, or null when it has none
+// (yet). [known] holds the model the app has already, as its key and version, and is brought up to date;
+// an empty array says that is still the right one. Slow: not for the graphics thread.
+JNIEXPORT jbyteArray JNICALL Java_app_stormlight_xr_XrNative_loadModel(JNIEnv* env, jclass, jint h, jlongArray known) {
+  if (!xr.renderModels || h < 0 || h > 1) return nullptr;
+  auto list = function<PFN_xrEnumerateRenderModelPathsFB>("xrEnumerateRenderModelPathsFB");
+  auto describe = function<PFN_xrGetRenderModelPropertiesFB>("xrGetRenderModelPropertiesFB");
+  auto load = function<PFN_xrLoadRenderModelFB>("xrLoadRenderModelFB");
+  if (!list || !describe || !load) return nullptr;
+  // A path may only be asked about once the headset has listed it.
+  uint32_t count = 0;
+  if (XR_FAILED(list(xr.session, 0, &count, nullptr)) || count == 0) return nullptr;
+  std::vector<XrRenderModelPathInfoFB> paths(count, {XR_TYPE_RENDER_MODEL_PATH_INFO_FB});
+  if (XR_FAILED(list(xr.session, count, &count, paths.data()))) return nullptr;
+  const XrPath wanted = path(h == 0 ? "/model_fb/controller/left" : "/model_fb/controller/right");
+  bool offered = false;
+  for (uint32_t i = 0; i < count; i++) offered = offered || paths[i].path == wanted;
+  if (!offered) return nullptr;
+
+  XrRenderModelCapabilitiesRequestFB able{XR_TYPE_RENDER_MODEL_CAPABILITIES_REQUEST_FB};
+  able.flags = XR_RENDER_MODEL_SUPPORTS_GLTF_2_0_SUBSET_1_BIT_FB | XR_RENDER_MODEL_SUPPORTS_GLTF_2_0_SUBSET_2_BIT_FB;
+  XrRenderModelPropertiesFB model{XR_TYPE_RENDER_MODEL_PROPERTIES_FB};
+  model.next = &able;
+  XrResult result = describe(xr.session, wanted, &model);
+  if (result != XR_SUCCESS || model.modelKey == XR_NULL_RENDER_MODEL_KEY_FB) {
+    LOG("Controller model %d isn't there (%d)", h, result);
+    return nullptr;
+  }
+  jlong have[2] = {};
+  env->GetLongArrayRegion(known, 0, 2, have);
+  const jlong now[2] = {static_cast<jlong>(model.modelKey), static_cast<jlong>(model.modelVersion)};
+  if (have[0] == now[0] && have[1] == now[1]) return env->NewByteArray(0);
+
+  XrRenderModelLoadInfoFB info{XR_TYPE_RENDER_MODEL_LOAD_INFO_FB};
+  info.modelKey = model.modelKey;
+  XrRenderModelBufferFB buffer{XR_TYPE_RENDER_MODEL_BUFFER_FB};
+  result = load(xr.session, &info, &buffer);
+  if (result != XR_SUCCESS || buffer.bufferCountOutput == 0) {
+    LOG("Controller model %d wouldn't load (%d)", h, result);
+    return nullptr;
+  }
+  std::vector<uint8_t> bytes(buffer.bufferCountOutput);
+  buffer.bufferCapacityInput = static_cast<uint32_t>(bytes.size());
+  buffer.buffer = bytes.data();
+  result = load(xr.session, &info, &buffer);
+  LOG("Controller model %d: %.*s, version %u, %u bytes (%d)", h, XR_MAX_RENDER_MODEL_NAME_SIZE_FB, model.modelName,
+      model.modelVersion, buffer.bufferCountOutput, result);
+  if (result != XR_SUCCESS || buffer.bufferCountOutput == 0) return nullptr;
+  const jsize size = static_cast<jsize>(std::min<size_t>(buffer.bufferCountOutput, bytes.size()));
+  jbyteArray file = env->NewByteArray(size);
+  if (!file) return nullptr;
+  env->SetByteArrayRegion(file, 0, size, reinterpret_cast<const jbyte*>(bytes.data()));
+  env->SetLongArrayRegion(known, 0, 2, now);
+  return file;
+}
+
 // The headset's model of hand [h] as triangles in the cinema, [matrix] being the way there. Each corner
 // is a position and a texture position: how near the hand's outline it is, and how far it faces down.
 // Fills [out] when it has exactly the right size, and returns that size, or 0 without a model.
-JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_handMesh(JNIEnv* env, jclass, jint h, jfloatArray matrix,
+JNIEXPORT jint JNICALL Java_app_stormlight_xr_XrNative_handMesh(JNIEnv* env, jclass, jint h, jfloatArray matrix,
                                                               jfloatArray out) {
   const Hand& hand = xr.hands[h];
   const jint size = static_cast<jint>(hand.corners.size() * 5);
@@ -1129,7 +1215,7 @@ JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_handMesh(JNIEnv* env, jcla
 }
 
 // Whether the film's own layer has a picture of this size to go on showing.
-JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_filmReady(JNIEnv*, jclass, jint width, jint height) {
+JNIEXPORT jboolean JNICALL Java_app_stormlight_xr_XrNative_filmReady(JNIEnv*, jclass, jint width, jint height) {
   const Film& film = xr.film;
   return !film.refused && film.ready && film.width == width && film.height == height;
 }
@@ -1137,7 +1223,7 @@ JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_filmReady(JNIEnv*, jcl
 // A framebuffer to draw the film's newest picture into for its own layer, bottom row first; filmEnd
 // follows. 0 when the layer keeps the picture it has, and -1 when it can't show the film: it is then
 // drawn in the scene instead.
-JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_filmBegin(JNIEnv*, jclass, jint width, jint height) {
+JNIEXPORT jint JNICALL Java_app_stormlight_xr_XrNative_filmBegin(JNIEnv*, jclass, jint width, jint height) {
   Film& film = xr.film;
   if (film.refused || width < 1 || height < 1 || width > film.maxWidth || height > film.maxHeight) return -1;
   if (film.chain == XR_NULL_HANDLE || film.width != width || film.height != height) {
@@ -1161,7 +1247,7 @@ JNIEXPORT jint JNICALL Java_app_marqueevr_xr_XrNative_filmBegin(JNIEnv*, jclass,
 }
 
 // The picture is drawn: hands it to the headset. False when the layer can't show it.
-JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_filmEnd(JNIEnv*, jclass) {
+JNIEXPORT jboolean JNICALL Java_app_stormlight_xr_XrNative_filmEnd(JNIEnv*, jclass) {
   Film& film = xr.film;
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   if (film.levels > 1) {
@@ -1176,7 +1262,7 @@ JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_filmEnd(JNIEnv*, jclas
 // [drawn] says whether both eyes were drawn this frame; [room] shows the real room behind them.
 // [screen], when the film is on its own layer this frame: its pose (7), width, height, radius (0
 // when flat), and how two eyes share the picture (0 one for both, 1 side by side, 2 over under).
-JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_endFrame(JNIEnv* env, jclass, jboolean drawn, jboolean room,
+JNIEXPORT jboolean JNICALL Java_app_stormlight_xr_XrNative_endFrame(JNIEnv* env, jclass, jboolean drawn, jboolean room,
                                                                   jfloatArray screen) {
   XrCompositionLayerProjectionView views[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
@@ -1259,11 +1345,11 @@ JNIEXPORT jboolean JNICALL Java_app_marqueevr_xr_XrNative_endFrame(JNIEnv* env, 
   return !failed(xrEndFrame(xr.session, &end), "show a frame");
 }
 
-JNIEXPORT jstring JNICALL Java_app_marqueevr_xr_XrNative_error(JNIEnv* env, jclass) {
+JNIEXPORT jstring JNICALL Java_app_stormlight_xr_XrNative_error(JNIEnv* env, jclass) {
   return env->NewStringUTF(xr.error.c_str());
 }
 
-JNIEXPORT void JNICALL Java_app_marqueevr_xr_XrNative_destroy(JNIEnv* env, jclass) {
+JNIEXPORT void JNICALL Java_app_stormlight_xr_XrNative_destroy(JNIEnv* env, jclass) {
   dropEyes();
   dropFilm();
   auto drop = xr.instance ? function<PFN_xrDestroyHandTrackerEXT>("xrDestroyHandTrackerEXT") : nullptr;

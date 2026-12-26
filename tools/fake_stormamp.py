@@ -256,7 +256,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        if self.path in ("/api/stormlight/signin", "/api/marquee/signin"):
+        if self.path == "/api/stormlight/signin":
             return self.send({"loggedIn": True, "cookie": COOKIE + "; Path=/; HttpOnly"})
         if not self.signed_in():
             return self.send({"error": "Please log in"}, status=401)

@@ -1,0 +1,4 @@
+<!-- StormLight Test's icon is blue. The same colour as TRIAL in tools/MakeBrand.java. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+  <solid android:color="#1F5C99" />
+</shape>

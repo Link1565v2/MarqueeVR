@@ -13,10 +13,9 @@ using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
 static class SteamLibrary {
-  const string Title = "StormLight";
-  /** The program Steam starts, and its name before StormLight was called that. */
-  public const string Exe = "StormLight.exe";
-  public const string OldExe = "MarqueeVR.exe";
+  const string Title = AppVersion.Name;
+  /** The program Steam starts. */
+  public const string Exe = AppVersion.Name + ".exe";
   const string LaunchOptions = "--play";
 
   /** Steam's folder, or null where it isn't installed. */
@@ -175,8 +174,8 @@ static class SteamLibrary {
     string exe = (Value(entry, "Exe") ?? Value(entry, "exe") ?? "").Trim('"');
     if (exe.Length == 0) return false;
     string file = Path.GetFileName(exe);
-    if (!string.Equals(file, Exe, StringComparison.OrdinalIgnoreCase)
-        && !string.Equals(file, OldExe, StringComparison.OrdinalIgnoreCase)) return false;
+    if (!AppVersion.Test && string.Equals(file, Previous.Exe, StringComparison.OrdinalIgnoreCase)) return true;
+    if (!string.Equals(file, Exe, StringComparison.OrdinalIgnoreCase)) return false;
     return folder == null || string.Equals(Path.GetDirectoryName(exe).TrimEnd('\\'), folder.TrimEnd('\\'),
         StringComparison.OrdinalIgnoreCase) || Value(entry, "AppName") == Title;
   }
@@ -256,7 +255,7 @@ static class SteamLibrary {
 
   /** Writes the file whole, after keeping the old one beside it, once, in case anything goes wrong. */
   static void Save(string file, Node root) {
-    string backup = file + ".before-marquee";
+    string backup = file + ".before-stormlight";
     if (File.Exists(file) && !File.Exists(backup)) File.Copy(file, backup);
     string temporary = file + ".new";
     using (BinaryWriter writer = new BinaryWriter(File.Create(temporary))) {

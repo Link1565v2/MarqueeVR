@@ -12,27 +12,22 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("StormLight setup")]
-[assembly: AssemblyProduct("StormLight")]
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyTitle(AppVersion.Name + " setup")]
+[assembly: AssemblyProduct(AppVersion.Name)]
 
 static class Setup {
-  public const string Name = "StormLight";
-  /** What the app was called before, and still is in the places an update has to find: the Run entry and old shortcuts. */
-  public const string OldName = "Marquee VR";
-  /** The program setup installs, and its name before: an update finds the old one and takes it away. */
-  public const string Exe = "StormLight.exe";
-  public const string OldExe = "MarqueeVR.exe";
-  public const string Version = "0.2.0";
-  public const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MarqueeVR";
+  public const string Name = AppVersion.Name;
+  /** The program setup installs. */
+  public const string Exe = AppVersion.Name + ".exe";
+  public const string Version = AppVersion.Text; // Written by make-setup.ps1.
+  public const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + AppVersion.Name;
   public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
   /**
    * The list, kept in the install folder, of what setup put there: one top-level name a line.
    * It's written before anything else and removed after everything else, so a folder with it
    * in is StormLight's even when an install or an uninstall stopped half way.
    */
-  public const string Manifest = "install-files.txt";
+  public const string Manifest = AppVersion.Test ? "install-files-test.txt" : "install-files.txt"; // So neither takes the other's folder for its own.
 
   /** A picture built into this program by make-setup.ps1, or null if it was built without it. */
   public static T Art<T>(string name, Func<Stream, T> read) where T : class {
@@ -44,7 +39,7 @@ static class Setup {
     }
   }
   /** What every version so far has put in the folder, for installs from before the list was kept. */
-  static readonly string[] KnownFiles = { "lib", "runtime", "native", "jcef", Exe, OldExe, "uninstall.exe" };
+  static readonly string[] KnownFiles = { "lib", "runtime", "native", "jcef", Exe, Previous.Exe, "uninstall.exe" };
 
   public static readonly Color Background = Color.FromArgb(0x1A, 0x14, 0x10);
   public static readonly Color Raised = Color.FromArgb(0x2A, 0x22, 0x1C);
@@ -61,17 +56,24 @@ static class Setup {
       return Uninstaller.Run(args[1]) ? 0 : 1;
     }
     if (Path.GetFileName(self).ToLowerInvariant().StartsWith("uninstall") || Array.IndexOf(args, "/uninstall") >= 0) {
-      string copy = Path.Combine(Path.GetTempPath(), "StormLight-uninstall.exe");
+      string copy = Path.Combine(Path.GetTempPath(), AppVersion.Name + "-uninstall.exe");
       try {
         File.Copy(self, copy, true);
         Process.Start(copy, "/uninstall-from \"" + Path.GetDirectoryName(self) + "\"");
       } catch (Exception e) {
         // Most often an uninstall that is already open, holding the copy.
         MessageBox.Show("The uninstaller couldn't start: " + e.Message + "\n\nIf it's already open, finish there. Otherwise try again.",
-            "Uninstall StormLight", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            "Uninstall " + AppVersion.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         return 1;
       }
       return 0;
+    }
+    // From the app itself: update the copy in that folder, once the window with that process id has closed.
+    if (args.Length >= 2 && args[0] == "/update") {
+      int app;
+      UpdateForm form = new UpdateForm(args[1], args.Length > 2 && int.TryParse(args[2], out app) ? app : 0);
+      Application.Run(form);
+      return form.Worked ? 0 : 1;
     }
     if (StartedAgainOutside(self)) return 0;
     Application.Run(new SetupForm());
@@ -85,7 +87,7 @@ static class Setup {
   static bool StartedAgainOutside(string self) {
     if (!PrivateAppData.Here) return false;
     // Only once: if the new one finds itself in the same place, it carries on there.
-    string mark = Path.Combine(Path.GetTempPath(), "StormLight-setup-again");
+    string mark = Path.Combine(Path.GetTempPath(), AppVersion.Name + "-setup-again");
     try {
       if (File.Exists(mark) && DateTime.UtcNow - File.GetLastWriteTimeUtc(mark) < TimeSpan.FromSeconds(20)) {
         File.Delete(mark);
@@ -117,7 +119,7 @@ static class Setup {
 
   /** StormLight is, or was being, installed in [folder]: only then are files in it ours to replace or remove. */
   public static bool IsInstall(string folder) {
-    return File.Exists(Path.Combine(folder, Exe)) || File.Exists(Path.Combine(folder, OldExe)) || File.Exists(Path.Combine(folder, Manifest));
+    return File.Exists(Path.Combine(folder, Exe)) || File.Exists(Path.Combine(folder, Previous.Exe)) || File.Exists(Path.Combine(folder, Manifest));
   }
 
   /** [folder] is somebody else's: it has things in it and StormLight isn't one of them. */
@@ -174,14 +176,6 @@ static class Setup {
 
   public static string DesktopShortcut() {
     return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Name + ".lnk");
-  }
-
-  /** The Start menu and desktop shortcuts from when the app was called Marquee VR. */
-  public static void RemoveOldShortcuts() {
-    foreach (Environment.SpecialFolder place in new[] { Environment.SpecialFolder.Programs, Environment.SpecialFolder.DesktopDirectory }) {
-      string old = Path.Combine(Environment.GetFolderPath(place), OldName + ".lnk");
-      try { if (File.Exists(old)) File.Delete(old); } catch (Exception) { }
-    }
   }
 
   /** A Windows shortcut, made with the shell's own scripting object. */
@@ -267,19 +261,19 @@ class SetupForm : Form {
       title.SetBounds(98, 24, 34 * name.Width / name.Height, 34);
       Controls.Add(title);
     } else {
-      Label title = Setup.Text("StormLight", 20f, Setup.Gold, true);
+      Label title = Setup.Text(AppVersion.Name, 20f, Setup.Gold, true);
       title.SetBounds(96, 22, 420, 40);
       Controls.Add(title);
     }
-    Label line = Setup.Text("Your Plex library in a virtual cinema. Version " + Setup.Version + ".", 10f, Setup.Muted, false);
+    Label line = Setup.Text((AppVersion.Test ? "A test build, beside the real one. Version " : "Your Plex library in a virtual cinema. Version ") + Setup.Version + ".", 10f, Setup.Muted, false);
     line.SetBounds(98, 60, 440, 24);
     Controls.Add(line);
 
     Label where = Setup.Text("Install in", 10f, Color.White, true);
     where.SetBounds(28, 108, 200, 22);
     Controls.Add(where);
-    folder.Text = ExistingFolder() ?? Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\StormLight");
+    folder.Text = ExistingFolder() ?? Previous.Renamed(Previous.Folder()) ?? Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\" + AppVersion.Name);
     folder.BackColor = Setup.Raised;
     folder.ForeColor = Color.White;
     folder.BorderStyle = BorderStyle.FixedSingle;
@@ -291,14 +285,15 @@ class SetupForm : Form {
     Controls.Add(browse);
 
     Option(desktop, "Put a shortcut on the desktop", true, 180);
-    Option(startup, "Start with Windows, by the clock (passes friends on to your Quest's rooms)", true, 210);
-    Option(open, "Open StormLight when setup finishes", true, 240);
+    Option(startup, AppVersion.Test ? "Start with Windows, by the clock" : "Start with Windows, by the clock (passes friends on to your Quest's rooms)", !AppVersion.Test, 210);
+    Option(open, "Open " + AppVersion.Name + " when setup finishes", true, 240);
     if (extra > 0) {
-      Option(steam, "Add it to Steam, with its artwork", true, 270);
+      Option(steam, "Add it to Steam, with its artwork", !AppVersion.Test, 270);
       Option(vrLibrary, "Also list it in SteamVR's library (Steam then tags it as VR)", true, 300);
       vrLibrary.Left = 52;
       vrLibrary.Width = 480;
       steam.CheckedChanged += delegate { vrLibrary.Enabled = steam.Checked; };
+      vrLibrary.Enabled = steam.Checked;
     }
 
     progress.SetBounds(28, 290 + extra, 504, 10);
@@ -310,7 +305,7 @@ class SetupForm : Form {
     status.SetBounds(28, 306 + extra, 504, 40);
     Controls.Add(status);
 
-    install = Setup.GoldButton(ExistingFolder() != null ? "Update" : "Install", true);
+    install = Setup.GoldButton(ExistingFolder() != null || Previous.Folder() != null ? "Update" : "Install", true);
     install.SetBounds(392, 348 + extra, 140, 38);
     install.Click += delegate { Install(); };
     Controls.Add(install);
@@ -342,8 +337,8 @@ class SetupForm : Form {
 
   void Browse() {
     using (FolderBrowserDialog dialog = new FolderBrowserDialog()) {
-      dialog.Description = "Choose where StormLight goes. A \"StormLight\" folder is made inside it.";
-      if (dialog.ShowDialog(this) == DialogResult.OK) folder.Text = Path.Combine(dialog.SelectedPath, "StormLight");
+      dialog.Description = "Choose where " + AppVersion.Name + " goes. A \"" + AppVersion.Name + "\" folder is made inside it.";
+      if (dialog.ShowDialog(this) == DialogResult.OK) folder.Text = Path.Combine(dialog.SelectedPath, AppVersion.Name);
     }
   }
 
@@ -362,7 +357,7 @@ class SetupForm : Form {
       folder.Text = target;
       moved = true;
       if (Setup.HoldsOtherThings(target)) {
-        status.Text = "That folder has other things in it. Choose an empty folder, or one StormLight is already in.";
+        status.Text = "That folder has other things in it. Choose an empty folder, or one " + AppVersion.Name + " is already in.";
         return;
       }
     }
@@ -372,11 +367,13 @@ class SetupForm : Form {
     steamVr = inVrLibrary;
     foreach (Control control in Controls) if (control is CheckBox || control is Button || control is TextBox) control.Enabled = false;
     progress.Visible = true;
-    status.Text = moved ? "That folder has other things in it, so StormLight goes in its own folder inside. Installing…" : "Installing…";
+    status.Text = moved ? "That folder has other things in it, so " + AppVersion.Name + " goes in its own folder inside. Installing…" : "Installing…";
     Thread worker = new Thread(delegate() {
       try {
+        string previous = Previous.Folder();
         Copy(target);
         Finish(target, desktopLink, atStartup);
+        Replace(previous, target, toSteam);
         string steamProblem = null;
         if (toSteam) {
           try {
@@ -402,7 +399,7 @@ class SetupForm : Form {
       // An update. Nothing is stopped or cleared in a folder that isn't StormLight's already.
       Setup.StopRunning(target);
       // The program under its old name: the shortcuts, Steam and the Run entry are all pointed at the new one below.
-      string old = Path.Combine(target, Setup.OldExe);
+      string old = Path.Combine(target, Previous.Exe);
       if (File.Exists(old)) File.Delete(old);
       // Old jars, runtime and browser files would linger next to new ones, and Java loads every jar it finds.
       foreach (string part in new string[] { "lib", "runtime", "native", "jcef" }) {
@@ -444,14 +441,13 @@ class SetupForm : Form {
   }
 
   static void Finish(string target, bool desktopLink, bool atStartup) {
-    Setup.RemoveOldShortcuts();
     string exe = Path.Combine(target, Setup.Exe);
     Setup.MakeShortcut(Setup.StartMenuShortcut(), exe, "", "Watch your Plex library in a virtual cinema");
     if (desktopLink) Setup.MakeShortcut(Setup.DesktopShortcut(), exe, "", "Watch your Plex library in a virtual cinema");
     else if (File.Exists(Setup.DesktopShortcut())) File.Delete(Setup.DesktopShortcut());
     using (RegistryKey run = Registry.CurrentUser.CreateSubKey(Setup.RunKey)) {
-      if (atStartup) run.SetValue(Setup.OldName, "\"" + exe + "\" --background");
-      else run.DeleteValue(Setup.OldName, false);
+      if (atStartup) run.SetValue(Setup.Name, "\"" + exe + "\" --background");
+      else run.DeleteValue(Setup.Name, false);
     }
     long size = 0;
     foreach (string file in Directory.GetFiles(target, "*", SearchOption.AllDirectories)) size += new FileInfo(file).Length;
@@ -468,9 +464,29 @@ class SetupForm : Form {
     }
   }
 
+  /** StormLight is in [target]: a copy from before it had this name, in [previous] or null, gives it its settings and goes. */
+  static void Replace(string previous, string target, bool toSteam) {
+    bool elsewhere = previous != null && Setup.IsInstall(previous)
+        && !Setup.Same(Path.GetFullPath(previous).TrimEnd('\\'), Path.GetFullPath(target).TrimEnd('\\'));
+    if (elsewhere) Setup.StopRunning(previous);
+    try {
+      Previous.MoveData(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+    } catch (Exception) {
+      // Something still has a file in there open: StormLight.exe moves it as it starts.
+    }
+    Previous.Forget();
+    if (!elsewhere) return;
+    try {
+      if (!toSteam) SteamLibrary.Remove(previous); // Its entry would start a program that's gone.
+      Uninstaller.RemoveFiles(previous);
+    } catch (Exception) {
+      // A file in use there. StormLight is installed and works without it going.
+    }
+  }
+
   void Done(string target, bool openAfter, bool toSteam, string steamProblem) {
     progress.Value = 100;
-    status.Text = "StormLight is installed. It's in your Start menu, and lives by the clock while it runs.";
+    status.Text = AppVersion.Name + " is installed. It's in your Start menu, and lives by the clock while it runs.";
     install.Text = "Close";
     install.Enabled = true;
     finished = true;
@@ -478,13 +494,13 @@ class SetupForm : Form {
     openNow.Visible = true;
     AcceptButton = openNow;
     if (steamProblem != null) {
-      MessageBox.Show(this, "StormLight is installed, but it couldn't be added to Steam: " + steamProblem +
+      MessageBox.Show(this, AppVersion.Name + " is installed, but it couldn't be added to Steam: " + steamProblem +
           "\n\nYou can add it yourself with Add a Non-Steam Game, with --play as its launch option.",
-          "StormLight setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+          AppVersion.Name + " setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     } else if (toSteam && SteamLibrary.Running) {
       // Steam reads its library only as it starts.
-      if (MessageBox.Show(this, "StormLight is in your Steam library now, but Steam is open and won't show it until it restarts." +
-              "\n\nRestart Steam now?", "StormLight setup", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes) {
+      if (MessageBox.Show(this, AppVersion.Name + " is in your Steam library now, but Steam is open and won't show it until it restarts." +
+              "\n\nRestart Steam now?", AppVersion.Name + " setup", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes) {
         string exe = Path.Combine(target, Setup.Exe);
         bool vr = steamVr;
         steamRestart = new Thread(delegate() { SteamLibrary.Restart(delegate { SteamLibrary.Add(exe, vr); }); });
@@ -506,7 +522,7 @@ class SetupForm : Form {
     install.Enabled = false;
     Thread restart = steamRestart;
     if (restart != null && (restart.IsAlive || !SteamLibrary.Ready)) {
-      status.Text = "Waiting for Steam to restart, then StormLight opens…";
+      status.Text = "Waiting for Steam to restart, then " + AppVersion.Name + " opens…";
     }
     Thread opener = new Thread(delegate() {
       if (restart != null) {
@@ -532,14 +548,213 @@ class SetupForm : Form {
   }
 }
 
+/**
+ * StormLight updating itself. Unlike an install there is nothing to choose: the shortcuts, Windows' start list,
+ * Steam and the settings are as the viewer left them, and only the program's own files are changed. The new ones are
+ * unpacked beside the old first and then swapped in, so whatever goes wrong there is a whole StormLight to open.
+ */
+class UpdateForm : Form {
+  /** The new files as they're unpacked, and the old ones until the new are in. Both inside the install folder. */
+  const string Fresh = "update-new", Before = "update-old";
+  readonly string target;
+  readonly int app;
+  readonly ProgressBar progress = new ProgressBar();
+  readonly Label status;
+  bool working = true;
+  public bool Worked;
+
+  public UpdateForm(string target, int app) {
+    this.target = Path.GetFullPath(target);
+    this.app = app;
+    Text = Setup.Name;
+    Icon = Setup.Art("stormlight.ico", stream => new Icon(stream, 64, 64)) ?? Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+    FormBorderStyle = FormBorderStyle.FixedSingle;
+    MaximizeBox = false;
+    MinimizeBox = false;
+    StartPosition = FormStartPosition.CenterScreen;
+    BackColor = Setup.Background;
+    AutoScaleMode = AutoScaleMode.Dpi;
+    ClientSize = new Size(440, 110);
+    Label title = Setup.Text("Updating " + AppVersion.Name + " to " + Setup.Version, 13f, Setup.Gold, true);
+    title.SetBounds(24, 16, 400, 28);
+    Controls.Add(title);
+    progress.SetBounds(24, 54, 392, 10);
+    Controls.Add(progress);
+    status = Setup.Text("It opens again when it's done.", 9.5f, Setup.Muted, false);
+    status.SetBounds(24, 74, 392, 24);
+    Controls.Add(status);
+    // Closing the window half way would leave the job half done.
+    FormClosing += delegate(object sender, FormClosingEventArgs e) { if (working && e.CloseReason == CloseReason.UserClosing) e.Cancel = true; };
+    Shown += delegate {
+      Thread worker = new Thread(Work);
+      worker.IsBackground = false;
+      worker.Start();
+    };
+  }
+
+  void Work() {
+    string problem = null;
+    try {
+      Update();
+      Worked = true;
+    } catch (Exception e) {
+      problem = e.Message;
+    }
+    BeginInvoke((MethodInvoker) delegate {
+      if (problem != null) {
+        MessageBox.Show(this, AppVersion.Name + " couldn't be updated: " + problem + "\n\nYou still have the version you had.",
+            Setup.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+      }
+      string exe = Path.Combine(target, Setup.Exe);
+      // A folder that isn't StormLight's has nothing in it to open.
+      if (Setup.IsInstall(target) && File.Exists(exe)) {
+        try {
+          ProcessStartInfo start = new ProcessStartInfo(exe);
+          start.WorkingDirectory = target;
+          start.UseShellExecute = false;
+          Process.Start(start);
+        } catch (Exception) {
+          // It's in the Start menu.
+        }
+      }
+      working = false;
+      Close();
+    });
+  }
+
+  new void Update() {
+    if (!File.Exists(Path.Combine(target, Setup.Exe))) throw new IOException("it isn't in " + target + ".");
+    // The window is closing by itself, telling Plex where the film was left; it's given time to.
+    if (app != 0) {
+      try {
+        using (Process window = Process.GetProcessById(app)) window.WaitForExit(20000);
+      } catch (ArgumentException) {
+        // Closed already.
+      }
+    }
+    string fresh = Path.Combine(target, Fresh), before = Path.Combine(target, Before);
+    Clear(fresh);
+    List<string> names = new List<string>();
+    try {
+      Unpack(fresh, names);
+      // The icon by the clock, and anything of StormLight's still open.
+      Setup.StopRunning(target);
+      Clear(before);
+      Swap(fresh, before, names);
+    } finally {
+      TryClear(fresh);
+    }
+    TryClear(before);
+    Register(names);
+  }
+
+  void Unpack(string fresh, List<string> names) {
+    Directory.CreateDirectory(fresh);
+    string root = fresh.TrimEnd('\\') + "\\";
+    using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("app.zip"))
+    using (ZipArchive zip = new ZipArchive(stream, ZipArchiveMode.Read)) {
+      int count = zip.Entries.Count, done = 0;
+      foreach (ZipArchiveEntry entry in zip.Entries) {
+        string path = Path.GetFullPath(Path.Combine(fresh, entry.FullName));
+        string top = Setup.TopName(entry.FullName);
+        if (top == null || !path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue; // Never outside the folder.
+        if (!Setup.Has(names, top)) names.Add(top);
+        if (entry.FullName.EndsWith("/")) {
+          Directory.CreateDirectory(path);
+        } else {
+          Directory.CreateDirectory(Path.GetDirectoryName(path));
+          entry.ExtractToFile(path, true);
+        }
+        done++;
+        if (done % 25 == 0 || done == count) {
+          int percent = done * 95 / count;
+          BeginInvoke((MethodInvoker) delegate { progress.Value = percent; });
+        }
+      }
+    }
+    if (!Setup.Has(names, Setup.Exe) || !Setup.Has(names, "runtime")) throw new IOException("the update isn't complete.");
+  }
+
+  /** Moves the old files out and the new ones in, or, if any of it fails, everything back where it was. */
+  void Swap(string fresh, string before, List<string> names) {
+    Directory.CreateDirectory(before);
+    List<string[]> moved = new List<string[]>();
+    try {
+      foreach (string name in names) {
+        string place = Path.Combine(target, name);
+        if (!Directory.Exists(place) && !File.Exists(place)) continue;
+        MoveTo(place, Path.Combine(before, name));
+        moved.Add(new string[] { place, Path.Combine(before, name) });
+      }
+      foreach (string name in names) {
+        MoveTo(Path.Combine(fresh, name), Path.Combine(target, name));
+        moved.Add(new string[] { Path.Combine(fresh, name), Path.Combine(target, name) });
+      }
+    } catch (Exception) {
+      moved.Reverse();
+      foreach (string[] move in moved) MoveTo(move[1], move[0]);
+      Directory.Delete(before, false); // Only if it is empty, as it is once everything is back.
+      throw;
+    }
+  }
+
+  /** A program that has only just stopped, or a virus scanner, can hold a file a little longer. */
+  static void MoveTo(string from, string to) {
+    for (int attempt = 0; ; attempt++) {
+      try {
+        if (Directory.Exists(from)) Directory.Move(from, to);
+        else File.Move(from, to);
+        return;
+      } catch (Exception) {
+        if (attempt >= 40) throw;
+        Thread.Sleep(250);
+      }
+    }
+  }
+
+  static void Clear(string folder) {
+    if (Directory.Exists(folder)) Directory.Delete(folder, true);
+  }
+
+  static void TryClear(string folder) {
+    try { Clear(folder); } catch (Exception) { } // Cleared by the next update, or by uninstalling.
+  }
+
+  /**
+   * For a StormLight that setup installed, brings the uninstaller, the list of its files and Windows' own list of
+   * programs up to date. A copy unpacked from the zip has none of those, and gets none. The new version is in by
+   * now, so nothing here may undo that.
+   */
+  void Register(List<string> names) {
+    try {
+      string uninstaller = Path.Combine(target, "uninstall.exe");
+      if (!File.Exists(uninstaller)) return;
+      List<string> listed = Setup.ListedFiles(target);
+      foreach (string name in names) if (!Setup.Has(listed, name)) listed.Add(name);
+      foreach (string name in new string[] { "uninstall.exe", Fresh, Before }) if (!Setup.Has(listed, name)) listed.Add(name);
+      File.WriteAllLines(Path.Combine(target, Setup.Manifest), listed.ToArray());
+      File.Copy(Application.ExecutablePath, uninstaller, true);
+      using (RegistryKey key = Registry.CurrentUser.OpenSubKey(Setup.UninstallKey, true)) {
+        if (key == null) return;
+        string place = key.GetValue("InstallLocation") as string;
+        // Only this copy's own entry.
+        if (string.IsNullOrEmpty(place) || !Setup.Same(Path.GetFullPath(place).TrimEnd('\\'), target.TrimEnd('\\'))) return;
+        key.SetValue("DisplayVersion", Setup.Version);
+      }
+    } catch (Exception) {
+      // Only Windows' list says the old version, until the next one.
+    }
+  }
+}
+
 static class Uninstaller {
   /**
    * Deletes what setup put in [folder] and nothing else, then the folder itself if that left it
    * empty. The program, the uninstaller and the list go last, in that order: if a file is in use
    * and this stops part way, the folder still counts as an install and uninstalling again finishes.
    */
-  static void RemoveFiles(string folder) {
-    List<string> last = new List<string> { Setup.Exe, Setup.OldExe, "uninstall.exe" };
+  public static void RemoveFiles(string folder) {
+    List<string> last = new List<string> { Setup.Exe, Previous.Exe, "uninstall.exe" };
     foreach (string name in Setup.FilesToRemove(folder)) if (!Setup.Has(last, name)) Remove(Path.Combine(folder, name));
     foreach (string name in last) Remove(Path.Combine(folder, name));
     Remove(Path.Combine(folder, Setup.Manifest));
@@ -552,8 +767,8 @@ static class Uninstaller {
   }
 
   public static bool Run(string folder) {
-    if (MessageBox.Show("Remove StormLight from this PC?\n\nYour Plex sign-in and settings in AppData are kept, in case you install it again.",
-            "Uninstall StormLight", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) {
+    if (MessageBox.Show("Remove " + AppVersion.Name + " from this PC?\n\nYour Plex sign-in and settings in AppData are kept, in case you install it again.",
+            "Uninstall " + AppVersion.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) {
       return false;
     }
     try {
@@ -565,19 +780,18 @@ static class Uninstaller {
         Thread.Sleep(500);
         RemoveFiles(folder);
       }
-      Setup.RemoveOldShortcuts();
       if (File.Exists(Setup.StartMenuShortcut())) File.Delete(Setup.StartMenuShortcut());
       if (File.Exists(Setup.DesktopShortcut())) File.Delete(Setup.DesktopShortcut());
-      using (RegistryKey run = Registry.CurrentUser.CreateSubKey(Setup.RunKey)) run.DeleteValue(Setup.OldName, false);
+      using (RegistryKey run = Registry.CurrentUser.CreateSubKey(Setup.RunKey)) run.DeleteValue(Setup.Name, false);
       Registry.CurrentUser.DeleteSubKeyTree(Setup.UninstallKey, false);
       try { SteamLibrary.Remove(folder); } catch (Exception) { } // Steam's own list can be tidied by hand.
       MessageBox.Show(Directory.Exists(folder) && Setup.HoldsOtherThings(folder)
-          ? "StormLight has been removed. Other files in its folder were left where they are."
-          : "StormLight has been removed.", "Uninstall StormLight", MessageBoxButtons.OK, MessageBoxIcon.Information);
+          ? AppVersion.Name + " has been removed. Other files in its folder were left where they are."
+          : AppVersion.Name + " has been removed.", "Uninstall " + AppVersion.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
       return true;
     } catch (Exception e) {
-      MessageBox.Show("StormLight couldn't be removed completely: " + e.Message + "\n\nQuit it from the tray and try again.",
-          "Uninstall StormLight", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+      MessageBox.Show(AppVersion.Name + " couldn't be removed completely: " + e.Message + "\n\nQuit it from the tray and try again.",
+          "Uninstall " + AppVersion.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
       return false;
     }
   }

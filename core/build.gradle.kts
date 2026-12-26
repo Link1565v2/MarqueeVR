@@ -16,6 +16,7 @@ dependencies {
   api(libs.okhttp)
   api(libs.serialization.json)
   api(libs.coroutines.core)
+  implementation(libs.smbj) // Network shares (SMB 2 and 3). Apache-2.0.
   testImplementation(libs.junit)
   testImplementation(libs.okhttp.mockwebserver)
   testImplementation(libs.coroutines.test)

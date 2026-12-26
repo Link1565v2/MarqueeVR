@@ -57,6 +57,9 @@ def make_media():
     # A phone video: upright, with an edit list that starts between key frames, as some phones write.
     run("phonefull.mp4", "-f", "lavfi", "-i", f"testsrc2=size=720x1280:rate=30:duration={SECONDS}", *tones[:4],
         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-g", "150", "-c:a", "aac")
+    # Photos: upright, wide, small, one the size cameras take, and one only the server can read.
+    for n, size in enumerate(("1200x1600", "3000x1000", "320x240", "6000x4000", "1600x1200"), 1):
+        run(f"photo{n}.jpg", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=1", "-vf", f"hue=h={n * 60}", "-frames:v", "1", "-update", "1", "-q:v", "3")
     run("phone.mp4", "-i", "phonefull.mp4", "-ss", "2.3", "-copyinkf", "-c", "copy")
 
 
@@ -113,6 +116,18 @@ def episode(n):
 
 SHOW = item("800", "Test Show", type="show", leafCount=3, viewedLeafCount=0)
 PHONE = item("700", "Phone Video", "phone", type="clip", librarySectionID=3)
+ALBUM = {"ratingKey": "750", "key": "/library/metadata/750/children", "type": "photo", "title": "Holiday", "composite": "/thumb/750", "librarySectionID": 3}
+
+
+def photo(n):
+    kind = "heic" if n % 5 == 0 else "jpg"
+    return {"ratingKey": str(9000 + n), "key": f"/library/metadata/{9000 + n}", "type": "photo", "title": f"Photo {n}", "librarySectionID": 3,
+            "originallyAvailableAt": f"2024-05-{n % 28 + 1:02}", "thumb": f"/thumb/{9000 + n}",
+            "Media": [{"id": n, "container": kind, "width": 100, "height": 100,
+                       "Part": [{"id": 9000 + n, "key": f"/library/parts/{9000 + n}/1/photo{(n - 1) % 5 + 1}.{kind}", "file": f"/photos/IMG_{n}.{kind}", "container": kind}]}]}
+
+
+PHOTOS = [photo(n) for n in range(1, 151)]
 SEASON = item("801", "Season 1", type="season", index=1, parentTitle="Test Show", leafCount=3)
 
 
@@ -205,7 +220,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply([{"name": "Test Server", "provides": "server", "clientIdentifier": SERVER_ID, "accessToken": TOKEN,
                                 "connections": [{"uri": f"http://{self.headers['Host']}", "local": True, "address": ""}]}])
 
-        everything = {i["ratingKey"]: i for i in [*catalogue(), SHOW, SEASON, *(episode(n) for n in (1, 2, 3)), PHONE]}
+        everything = {i["ratingKey"]: i for i in [*catalogue(), SHOW, SEASON, *(episode(n) for n in (1, 2, 3)), PHONE, ALBUM, *PHOTOS]}
         if path == "/library/sections":
             return self.container(Directory=[{"key": "1", "type": "movie", "title": "Films"},
                                              {"key": "2", "type": "show", "title": "TV Shows"},
@@ -213,21 +228,26 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/hubs/continueWatching":
             items = [everything[k] for k in progress if k in everything]
             return self.container(Hub=[{"title": "Continue Watching", "Metadata": items}])
+        if path == "/actions/removeFromContinueWatching":
+            progress.pop(q["ratingKey"], None)
+            return self.reply(b"")
         if path == "/hubs/promoted":
             return self.container(Hub=[{"title": "Recently Added Films", "Metadata": catalogue()[:12]},
                                        {"title": "Recently Added TV", "Metadata": [SHOW]},
-                                       {"title": "Recently Added Photos", "Metadata": [PHONE]}])
+                                       {"title": "Recently Added Photos", "Metadata": [PHONE, ALBUM, *PHOTOS[:6]]}])
         if path == "/hubs/search":
             hits = [i for i in everything.values() if q["query"].lower() in i["title"].lower()]
             return self.container(Hub=[{"title": "Results", "Metadata": hits[:30]}])
         if match := re.fullmatch(r"/library/sections/(\d)/all", path):
-            items = {"1": catalogue(), "2": [SHOW], "3": [PHONE]}[match[1]]
+            items = {"1": catalogue(), "2": [SHOW], "3": {"12": [PHONE], "13": PHOTOS, "14": [ALBUM]}[q.get("type", "12")] if match[1] == "3" else None}[match[1]]
             start, size = int(q["X-Plex-Container-Start"]), int(q["X-Plex-Container-Size"])
             return self.container(totalSize=len(items), offset=start, Metadata=items[start:start + size])
         if match := re.fullmatch(r"/library/metadata/(\d+)", path):
             return self.container(Metadata=[everything[match[1]]])
         if re.fullmatch(r"/library/metadata/800/children", path):
             return self.container(Metadata=[SEASON])
+        if path == "/library/metadata/750/children":
+            return self.container(Metadata=[*PHOTOS[:7], PHONE])
         if path.startswith("/library/metadata/80"):
             return self.container(Metadata=[episode(n) for n in (1, 2, 3)])
         if match := re.fullmatch(r"/library/parts/(\d+)", path):
@@ -240,6 +260,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/library/streams/5":
             return self.reply(SUBTITLES.replace("Subtitle", "External").encode(), "text/plain")
         if path == "/photo/:/transcode":
+            if "/parts/" in q["url"]:
+                print("  made a JPEG of", q["url"], q["width"], flush=True)
+                return self.file(q["url"].rsplit("/", 1)[1].split(".")[0] + ".jpg")
             return self.reply(poster(q["url"].rsplit("/", 1)[1]), "image/png")
         if path == "/:/timeline":
             if int(q["time"]) > 1000:

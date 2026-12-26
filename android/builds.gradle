@@ -1,0 +1,39 @@
+// What the three Android apps' builds have in common.
+//
+// "trial" is StormLight Test: the release under another app id, name and icon colour, so it installs beside the real
+// app with settings of its own (src/trial). Its code asks for BuildConfig.TEST_BUILD.
+//
+// How releases are signed: the key stays outside the project, in .stormlight in the home folder:
+// signing.properties there names the key file (keyStore), its keyAlias and its password. Without it, a release is
+// signed with this computer's debug key: fine to try out, but Android won't install it over a published StormLight.
+def signing = new File(System.getProperty("user.home"), ".stormlight/signing.properties")
+android {
+  defaultConfig.buildConfigField("boolean", "TEST_BUILD", "false")
+  buildTypes {
+    debug { applicationIdSuffix = ".debug" } // Beside the real app too: it's signed with another key, so can't go over it.
+    trial {
+      initWith(release)
+      applicationIdSuffix = ".test"
+      buildConfigField("boolean", "TEST_BUILD", "true")
+      matchingFallbacks = ["release"]
+    }
+  }
+  sourceSets.trial.res.srcDir("../android/trial-res")
+  if (signing.isFile()) {
+    def values = new Properties()
+    signing.withInputStream { values.load(it) }
+    signingConfigs {
+      release {
+        storeFile = new File(signing.parentFile, values.getProperty("keyStore"))
+        storePassword = values.getProperty("password")
+        keyAlias = values.getProperty("keyAlias")
+        keyPassword = values.getProperty("password")
+      }
+    }
+    buildTypes.release.signingConfig = signingConfigs.release
+  } else {
+    logger.warn("$project.path: no release key on this computer, so a release is signed with the debug key and isn't one to publish.")
+    buildTypes.release.signingConfig = signingConfigs.debug
+  }
+  buildTypes.trial.signingConfig = buildTypes.release.signingConfig
+}

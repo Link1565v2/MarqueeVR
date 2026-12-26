@@ -44,6 +44,8 @@ import org.w3c.dom.Node;
 public class MakeBrand {
   static final Color AMBER = new Color(0xE5, 0xA0, 0x0D);
   static final Color DARK = new Color(0x1E, 0x1D, 0x19);
+  /** The tile of StormLight Test, also in android/trial-res. */
+  static final Color TRIAL = new Color(0x1F, 0x5C, 0x99);
   static final Color PAPER = new Color(0xF6, 0xF6, 0xF4);
   static final Color NIGHT = new Color(0x16, 0x16, 0x15);
   static final Color WHITE = Color.WHITE;
@@ -246,8 +248,12 @@ public class MakeBrand {
 
   /** The app icon: the mark, white with its amber bolt, on a dark tile with round corners. */
   static BufferedImage tile(Mark mark, int size) {
+    return tile(mark, size, DARK);
+  }
+
+  static BufferedImage tile(Mark mark, int size, Color back) {
     return picture(size, size, size, g -> {
-      g.setColor(DARK);
+      g.setColor(back);
       g.fill(new RoundRectangle2D.Double(0, 0, size, size, size * TILE_ROUND * 2, size * TILE_ROUND * 2));
       double inner = size * (size < 32 ? 0.875 : IN_TILE);
       mark.draw(g, (size - inner) / 2, (size - inner) / 2, inner, WHITE, size);
@@ -406,11 +412,11 @@ public class MakeBrand {
   // ---------------------------------------------------------------- the files the apps use
 
   /** A Windows icon: small sizes as plain bitmaps, which every part of Windows draws, and 256 as PNG. */
-  static void ico(Mark mark, File file) throws Exception {
+  static void ico(Mark mark, Color back, File file) throws Exception {
     int[] sizes = {16, 20, 24, 32, 40, 48, 64, 128, 256};
     List<byte[]> images = new ArrayList<>();
     for (int size : sizes) {
-      BufferedImage image = tile(mark, size);
+      BufferedImage image = tile(mark, size, back);
       ByteArrayOutputStream bytes = new ByteArrayOutputStream();
       if (size >= 256) {
         ImageIO.write(image, "png", bytes);
@@ -544,9 +550,11 @@ public class MakeBrand {
     double wordWidth = (Double) words[2];
 
     // PC: the exe's and the setup's icon, and the window's and the tray's pictures.
-    ico(mark, new File("desktop/installer/stormlight.ico"));
+    ico(mark, DARK, new File("desktop/installer/stormlight.ico"));
+    ico(mark, TRIAL, new File("desktop/installer/stormlight-test.ico"));
     for (int size : new int[] {16, 20, 24, 32, 40, 48, 64, 128, 256}) {
       write(tile(mark, size), new File("desktop/src/main/resources/brand/icon-" + size + ".png"));
+      write(tile(mark, size, TRIAL), new File("desktop/src/main/resources/brand/test-icon-" + size + ".png"));
     }
     // The name in the setup window, at twice the size it is shown.
     int tall = 68, wide = (int) Math.ceil(wordWidth * tall / 100);
@@ -565,9 +573,9 @@ public class MakeBrand {
     }
 
     // The menus draw the mark and the name themselves, so they stay sharp at any size and take the menu colour.
-    text(new File("ui/src/app/marqueevr/ui/BrandArt.kt"),
+    text(new File("ui/src/app/stormlight/ui/BrandArt.kt"),
         "// Drawn by tools/MakeBrand.java from branding/stormlight-mark.svg. Change that, then run it again.\n"
-            + "package app.marqueevr.ui\n\n"
+            + "package app.stormlight.ui\n\n"
             + "/** StormLight's mark (in a 1024 square) and name (100 tall), as path data. */\n"
             + "internal object BrandArt {\n"
             + "  const val MARK = \"" + data(mark.body(512)) + "\"\n"

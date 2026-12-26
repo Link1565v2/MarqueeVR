@@ -1,7 +1,7 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 // The cinema drawing shared by the PC version and the Android OpenXR version. OpenGL calls go
-// through app.marqueevr.scene.gl, which each version fills in with its own OpenGL.
+// through app.stormlight.scene.gl, which each version fills in with its own OpenGL.
 plugins { alias(libs.plugins.kotlin.jvm) }
 
 java {

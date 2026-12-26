@@ -10,7 +10,7 @@ LOCAL_EXPORT_C_INCLUDES := $(OPENXR)/prefab/modules/headers/include
 include $(PREBUILT_SHARED_LIBRARY)
 
 include $(CLEAR_VARS)
-LOCAL_MODULE := marqueexr
+LOCAL_MODULE := stormlightxr
 LOCAL_SRC_FILES := xr.cpp
 LOCAL_CPPFLAGS := -std=c++17 -Wall
 LOCAL_LDLIBS := -llog -lEGL -lGLESv3

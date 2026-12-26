@@ -15,6 +15,25 @@ java {
 
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 
+/** VERSION, from the one version number in gradle.properties. */
+abstract class WriteVersion : DefaultTask() {
+  @get:Input abstract val version: Property<String>
+
+  @get:OutputDirectory abstract val into: DirectoryProperty
+
+  @TaskAction
+  fun write() {
+    into.file("Version.kt").get().asFile.writeText("package app.stormlight.desktop\n\nconst val VERSION = \"${version.get()}\"\n")
+  }
+}
+
+val writeVersion by
+    tasks.registering(WriteVersion::class) {
+      version.set(providers.gradleProperty("stormlight.version"))
+      into.set(layout.buildDirectory.dir("version"))
+    }
+
+sourceSets["main"].kotlin.srcDir(writeVersion)
 sourceSets["main"].kotlin.srcDir("../ui/src") // Screens shared with the Quest version.
 
 sourceSets["main"].resources.srcDir("../quest/src/shaders")
@@ -80,13 +99,13 @@ val unpackJcef by
     }
 
 application {
-  mainClass.set("app.marqueevr.desktop.MainKt")
+  mainClass.set("app.stormlight.desktop.MainKt")
   applicationDefaultJvmArgs = listOf("--enable-native-access=ALL-UNNAMED")
 }
 
 tasks.named<JavaExec>("run") {
-  systemProperty("marquee.native", layout.projectDirectory.dir("native").asFile.path)
-  systemProperty("marquee.jcef", layout.buildDirectory.dir("jcef").get().asFile.path)
+  systemProperty("stormlight.native", layout.projectDirectory.dir("native").asFile.path)
+  systemProperty("stormlight.jcef", layout.buildDirectory.dir("jcef").get().asFile.path)
   dependsOn(unpackJcef)
 }
 

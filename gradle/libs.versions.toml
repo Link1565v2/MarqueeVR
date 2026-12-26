@@ -40,6 +40,8 @@ compose-desktop-icons = "org.jetbrains.compose.material:material-icons-extended:
 lwjgl-bom = { group = "org.lwjgl", name = "lwjgl-bom", version.ref = "lwjgl" }
 jna = "net.java.dev.jna:jna-platform:5.17.0"
 joml = "org.joml:joml:1.10.8"
+smbj = "com.hierynomus:smbj:0.15.0"
+libmpv-android = "dev.jdtech.mpv:libmpv:1.1.0"
 openxr-loader = "org.khronos.openxr:openxr_loader_for_android:1.1.65"
 junit = "junit:junit:4.13.2"
 

@@ -14,6 +14,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "MarqueeVR"
+rootProject.name = "StormLight"
 
 include(":core", ":scene", ":quest", ":desktop", ":xr", ":phone")

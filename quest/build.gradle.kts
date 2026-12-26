@@ -9,31 +9,26 @@ plugins {
 
 android {
   testOptions { unitTests.isReturnDefaultValues = true }
-  namespace = "app.marqueevr"
+  namespace = "app.stormlight"
   compileSdk = 34
   ndkVersion = "27.0.12077973" // used by the Spatial SDK plugin to compile shaders
 
   defaultConfig {
-    applicationId = "app.marqueevr"
+    applicationId = "app.stormlight"
     minSdk = 34
     targetSdk = 34 // Horizon OS is Android 14
-    versionCode = 2
-    versionName = "0.2.0"
+    versionCode = providers.gradleProperty("stormlight.versionCode").get().toInt() // gradle.properties
+    versionName = providers.gradleProperty("stormlight.version").get()
+    ndk { abiFilters += "arm64-v8a" }
   }
 
   buildTypes {
-    debug {
-      // Its own id, so a debug build (with its test screen) installs beside the real app, not over it.
-      applicationIdSuffix = ".debug"
-    }
     release {
       isMinifyEnabled = false
-      // Signed with the local debug key so the APK can be sideloaded straight away.
-      // Use your own key before distributing it to other people.
-      signingConfig = signingConfigs.getByName("debug")
     }
   }
 
+  sourceSets["main"].kotlin.srcDir("../android/src") // Installing updates: the same on every Android version.
   sourceSets["main"].kotlin.srcDir("../ui/src") // Screens shared with the PC version.
 
   buildFeatures {
@@ -46,7 +41,10 @@ android {
     targetCompatibility = JavaVersion.VERSION_17
   }
 
-  packaging { resources.excludes += setOf("META-INF/LICENSE*", "LICENSE*") }
+  packaging {
+    resources.excludes += setOf("META-INF/LICENSE*", "LICENSE*")
+    jniLibs.pickFirsts += "**/libc++_shared.so" // mpv brings one too.
+  }
 
   lint {
     abortOnError = false
@@ -55,6 +53,9 @@ android {
 }
 
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
+
+// The mpv library asks for a newer Android SDK to build with than this app does, but nothing of that SDK is used here.
+tasks.configureEach { if (name.startsWith("check") && name.endsWith("AarMetadata")) enabled = false }
 
 dependencies {
   implementation(project(":core"))
@@ -77,6 +78,7 @@ dependencies {
   implementation(libs.media3.hls)
   implementation(libs.media3.okhttp)
   implementation(libs.media3.ui)
+  implementation(libs.libmpv.android) // Plays WMV and older AVI files, which Android can't. GPL-3.0-or-later.
 
   implementation(libs.coil)
   implementation(libs.coroutines)
@@ -85,3 +87,5 @@ dependencies {
 }
 
 spatial { shaders { sources.add(project.layout.projectDirectory.dir("src/shaders")) } }
+
+apply(from = "../android/builds.gradle") // The release key, and StormLight Test.

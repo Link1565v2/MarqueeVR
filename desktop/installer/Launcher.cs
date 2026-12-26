@@ -11,10 +11,8 @@ using System.IO;
 using System.Reflection;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("StormLight")]
-[assembly: AssemblyProduct("StormLight")]
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyTitle(AppVersion.Name)]
+[assembly: AssemblyProduct(AppVersion.Name)]
 
 static class Launcher {
   [STAThread]
@@ -23,20 +21,37 @@ static class Launcher {
     string folder = AppDomain.CurrentDomain.BaseDirectory;
     string java = Path.Combine(folder, @"runtime\bin\javaw.exe");
     if (!File.Exists(java)) {
-      MessageBox.Show("StormLight is missing some of its files. Install it again to fix this.", "StormLight",
+      MessageBox.Show(AppVersion.Name + " is missing some of its files. Install it again to fix this.", AppVersion.Name,
           MessageBoxButtons.OK, MessageBoxIcon.Error);
       return 1;
     }
-    string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MarqueeVR");
+    // STORMLIGHT_DATA and STORMLIGHT_CONTROL give a copy being tested its own settings folder and port.
+    string data = Environment.GetEnvironmentVariable("STORMLIGHT_DATA");
+    string control = Environment.GetEnvironmentVariable("STORMLIGHT_CONTROL");
+    int port;
+    if (string.IsNullOrEmpty(data)) {
+      string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+      data = Path.Combine(appData, AppVersion.Name);
+      try {
+        Previous.MoveData(appData);
+      } catch (Exception) {
+        // Starting anyway would begin with empty settings, and those would then stay.
+        MessageBox.Show("An older " + AppVersion.Name + " is still running and has your settings open. Quit it from its icon by the clock, then open " + AppVersion.Name + " again.",
+            AppVersion.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        return 1;
+      }
+    }
     Directory.CreateDirectory(data);
     bool background = Array.IndexOf(args, "--background") >= 0;
     bool play = Array.IndexOf(args, "--play") >= 0;
     string arguments =
         "-Xmx128m --enable-native-access=ALL-UNNAMED " +
-        Quote("-Dmarquee.exe=" + Application.ExecutablePath) + " " +
-        "-cp " + Quote(@"lib\*") + " app.marqueevr.desktop.RoomsKt " +
+        Quote("-Dstormlight.exe=" + Application.ExecutablePath) + " " +
+        (AppVersion.Test ? "-Dstormlight.test=true " : "") +
+        (int.TryParse(control, out port) ? "-Dstormlight.control=" + port + " " : "") +
+        "-cp " + Quote(@"lib\*") + " app.stormlight.desktop.RoomsKt " +
         (play ? "--play true " : "--open " + (background ? "false" : "true") + " ") +
-        "--log " + Quote(Path.Combine(data, "tray-log.txt"));
+        "--data " + Quote(data) + " --log " + Quote(Path.Combine(data, "tray-log.txt"));
     ProcessStartInfo start = new ProcessStartInfo(java, arguments);
     start.WorkingDirectory = folder;
     start.UseShellExecute = false;
@@ -47,7 +62,7 @@ static class Launcher {
         return started.ExitCode;
       }
     } catch (Exception e) {
-      MessageBox.Show("StormLight couldn't start: " + e.Message, "StormLight", MessageBoxButtons.OK, MessageBoxIcon.Error);
+      MessageBox.Show(AppVersion.Name + " couldn't start: " + e.Message, AppVersion.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
       return 1;
     }
     return 0;
@@ -55,7 +70,7 @@ static class Launcher {
 
   /** Adds StormLight to Steam again, or brings its entry and artwork up to date. */
   static int Steam() {
-    const string title = "StormLight";
+    const string title = AppVersion.Name;
     if (!SteamLibrary.Installed) {
       MessageBox.Show("Steam wasn't found on this PC.", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
       return 1;
@@ -68,17 +83,17 @@ static class Launcher {
         return 1;
       }
     } catch (Exception e) {
-      MessageBox.Show("StormLight couldn't be added to Steam: " + e.Message +
+      MessageBox.Show(AppVersion.Name + " couldn't be added to Steam: " + e.Message +
           "\n\nYou can add it yourself with Add a Non-Steam Game, with --play as its launch option.",
           title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
       return 1;
     }
     if (!SteamLibrary.Running) {
-      MessageBox.Show("StormLight is in your Steam library, with its artwork.", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+      MessageBox.Show(AppVersion.Name + " is in your Steam library, with its artwork.", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
       return 0;
     }
     // Steam reads its library only as it starts, and may write its own list back as it closes.
-    if (MessageBox.Show("StormLight is in your Steam library, with its artwork, but Steam is open and won't show the change until it restarts." +
+    if (MessageBox.Show(AppVersion.Name + " is in your Steam library, with its artwork, but Steam is open and won't show the change until it restarts." +
             "\n\nRestart Steam now? Anything playing through Steam should be closed first.",
             title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes) {
       SteamLibrary.Restart(delegate { SteamLibrary.Add(exe, null); });
