@@ -35,6 +35,7 @@ coroutines = "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0"
 coroutines-core = "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0"
 coroutines-test = "org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0"
 compose-desktop-windows = { group = "org.jetbrains.compose.desktop", name = "desktop-jvm-windows-x64", version.ref = "composeDesktop" }
+compose-desktop-linux = { group = "org.jetbrains.compose.desktop", name = "desktop-jvm-linux-x64", version.ref = "composeDesktop" }
 compose-desktop-material3 = "org.jetbrains.compose.material3:material3:1.9.0"
 compose-desktop-icons = "org.jetbrains.compose.material:material-icons-extended:1.7.3"
 lwjgl-bom = { group = "org.lwjgl", name = "lwjgl-bom", version.ref = "lwjgl" }

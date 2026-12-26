@@ -17,9 +17,14 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include "ktx.h"
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -36,6 +41,13 @@ struct Eye {
   uint32_t index = 0;
   int width = 0;
   int height = 0;
+};
+
+// A controller's model that the headset places and moves itself.
+struct Model {
+  XrRenderModelEXT handle = XR_NULL_HANDLE;
+  XrSpace space = XR_NULL_HANDLE;
+  std::vector<std::string> parts;
 };
 
 struct Hand {
@@ -109,6 +121,8 @@ struct State {
   XrAction aim = XR_NULL_HANDLE, held = XR_NULL_HANDLE, stick = XR_NULL_HANDLE;
   // Trigger, grip, lower, upper, stick press: PadButton's order. What each does is Kotlin's to say.
   XrAction buttons[5] = {};
+  // How far the trigger and the grip are squeezed, for moving them on the model where the headset leaves that to us.
+  XrAction pulls[2] = {};
   // The controller layouts beyond the standard ones that this headset knows.
   bool pico = false, focus3 = false, cosmos = false, hp = false, handProfile = false;
   XrPath handPath = XR_NULL_PATH, simplePath = XR_NULL_PATH;
@@ -124,6 +138,9 @@ struct State {
   PFN_xrLocateHandJointsEXT findJoints = nullptr;
   // The headset's own models of its controllers, and whether another controller may be in use now.
   bool renderModels = false;
+  // And the standard way to ask for them, which other headsets may know too.
+  bool standardModels = false;
+  PFN_xrGetRenderModelStateEXT modelState = nullptr;
   bool controllersChanged = false;
   bool refreshRate = false;
   bool performance = false;
@@ -137,6 +154,12 @@ struct State {
 };
 
 State xr;
+
+// Every model of the session, which end with it.
+std::vector<std::unique_ptr<Model>> models;
+std::mutex modelsLock;
+// The one for each hand now.
+std::atomic<Model*> current[2];
 
 PFNGLFRAMEBUFFERTEXTURE2DMULTISAMPLEEXTPROC framebufferTextureMultisample = nullptr;
 PFNGLRENDERBUFFERSTORAGEMULTISAMPLEEXTPROC renderbufferStorageMultisample = nullptr;
@@ -204,6 +227,8 @@ bool createInstance(JNIEnv* env, jobject activity) {
   xr.handMesh = xr.handTracking && want(XR_FB_HAND_TRACKING_MESH_EXTENSION_NAME);
   xr.swipes = xr.handProfile && want(XR_META_HAND_TRACKING_MICROGESTURES_EXTENSION_NAME);
   xr.renderModels = want(XR_FB_RENDER_MODEL_EXTENSION_NAME);
+  xr.standardModels = hasExtension(list, XR_EXT_INTERACTION_RENDER_MODEL_EXTENSION_NAME) && want(XR_EXT_UUID_EXTENSION_NAME) &&
+                      want(XR_EXT_RENDER_MODEL_EXTENSION_NAME) && want(XR_EXT_INTERACTION_RENDER_MODEL_EXTENSION_NAME);
   xr.refreshRate = want(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
   xr.performance = want(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
   xr.film.cylinders = want(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
@@ -544,7 +569,12 @@ bool createActions() {
     suggest(profile, {{xr.aim, "aim/pose"}, {select, trigger}, {main, "x/click|a/click"}, {back, "y/click|b/click"},
                       {grip, squeeze}, {xr.stick, "thumbstick"}, {press, "thumbstick/click"}});
   };
-  common("oculus/touch_controller", "trigger/value", "squeeze/value");
+  xr.pulls[0] = action("trigger_pull", "Trigger, how far", XR_ACTION_TYPE_FLOAT_INPUT);
+  xr.pulls[1] = action("grip_pull", "Grip, how far", XR_ACTION_TYPE_FLOAT_INPUT);
+  suggest("oculus/touch_controller", {{xr.aim, "aim/pose"}, {select, "trigger/value"}, {main, "x/click|a/click"},
+                                      {back, "y/click|b/click"}, {grip, "squeeze/value"}, {xr.stick, "thumbstick"},
+                                      {press, "thumbstick/click"}, {xr.pulls[0], "trigger/value"},
+                                      {xr.pulls[1], "squeeze/value"}});
   suggest("valve/index_controller", {{xr.aim, "aim/pose"}, {select, "trigger/click"}, {main, "a/click"},
                                      {back, "b/click"}, {grip, "squeeze/force"}, {xr.stick, "thumbstick"},
                                      {press, "thumbstick/click"}});
@@ -743,6 +773,15 @@ XrVector3f turned(const XrQuaternionf& q, XrVector3f v) {
 // Closed below [on] apart, and open again only past [off], so a pinch doesn't flutter.
 bool pinched(bool before, float apart, float on, float off) { return apart < (before ? off : on); }
 
+// Whether a hand that isn't seen as a bare one has a controller, rather than being out of sight.
+bool holdsController(int h) {
+  XrInteractionProfileState profile{XR_TYPE_INTERACTION_PROFILE_STATE};
+  if (XR_FAILED(xrGetCurrentInteractionProfile(xr.session, xr.hands[h].path, &profile))) return true;
+  if (profile.interactionProfile == XR_NULL_PATH) return false;
+  // (Without hand tracking, the pointer is all there is of a hand, and is worth showing.)
+  return profile.interactionProfile != xr.handPath || !xr.handTracking;
+}
+
 // Reads a hand that holds no controller: where it points, its pinches and its joints. Returns
 // whether there is one. [aimed]: [pose] already says where it points.
 bool readHand(int h, bool aimed, const XrPosef* head, XrPosef* pose, int* buttons, float* joints) {
@@ -907,6 +946,133 @@ float button(bool live, XrAction action, XrPath hand) {
   return XR_SUCCEEDED(xrGetActionStateBoolean(xr.session, &info, &value)) && value.isActive && value.currentState ? 1 : 0;
 }
 
+// The model of the controller in hand [h], the standard way: from any headset that knows it, whatever controller
+// is really in use, with its moving parts. False when there is none (yet).
+bool standardModel(int h, const jlong* have, jlong* now, std::vector<uint8_t>& bytes) {
+  auto list = function<PFN_xrEnumerateInteractionRenderModelIdsEXT>("xrEnumerateInteractionRenderModelIdsEXT");
+  auto whose = function<PFN_xrGetRenderModelPoseTopLevelUserPathEXT>("xrGetRenderModelPoseTopLevelUserPathEXT");
+  auto create = function<PFN_xrCreateRenderModelEXT>("xrCreateRenderModelEXT");
+  auto drop = function<PFN_xrDestroyRenderModelEXT>("xrDestroyRenderModelEXT");
+  auto describe = function<PFN_xrGetRenderModelPropertiesEXT>("xrGetRenderModelPropertiesEXT");
+  auto place = function<PFN_xrCreateRenderModelSpaceEXT>("xrCreateRenderModelSpaceEXT");
+  auto open = function<PFN_xrCreateRenderModelAssetEXT>("xrCreateRenderModelAssetEXT");
+  auto close = function<PFN_xrDestroyRenderModelAssetEXT>("xrDestroyRenderModelAssetEXT");
+  auto read = function<PFN_xrGetRenderModelAssetDataEXT>("xrGetRenderModelAssetDataEXT");
+  auto names = function<PFN_xrGetRenderModelAssetPropertiesEXT>("xrGetRenderModelAssetPropertiesEXT");
+  if (!list || !whose || !create || !drop || !describe || !place || !open || !close || !read || !names) return false;
+  XrInteractionRenderModelIdsEnumerateInfoEXT any{XR_TYPE_INTERACTION_RENDER_MODEL_IDS_ENUMERATE_INFO_EXT};
+  uint32_t count = 0;
+  if (XR_FAILED(list(xr.session, &any, 0, &count, nullptr)) || count == 0) return false;
+  std::vector<XrRenderModelIdEXT> ids(count);
+  if (XR_FAILED(list(xr.session, &any, count, &count, ids.data()))) return false;
+  const XrPath sides[2] = {xr.hands[0].path, xr.hands[1].path};
+  for (uint32_t i = 0; i < count; i++) {
+    XrRenderModelCreateInfoEXT info{XR_TYPE_RENDER_MODEL_CREATE_INFO_EXT};
+    info.renderModelId = ids[i];
+    XrRenderModelEXT handle = XR_NULL_HANDLE;
+    if (XR_FAILED(create(xr.session, &info, &handle))) continue;
+    XrInteractionRenderModelTopLevelUserPathGetInfoEXT ask{XR_TYPE_INTERACTION_RENDER_MODEL_TOP_LEVEL_USER_PATH_GET_INFO_EXT};
+    ask.topLevelUserPathCount = 2;
+    ask.topLevelUserPaths = sides;
+    XrPath side = XR_NULL_PATH;
+    XrRenderModelPropertiesGetInfoEXT about{XR_TYPE_RENDER_MODEL_PROPERTIES_GET_INFO_EXT};
+    XrRenderModelPropertiesEXT properties{XR_TYPE_RENDER_MODEL_PROPERTIES_EXT};
+    XrRenderModelSpaceCreateInfoEXT where{XR_TYPE_RENDER_MODEL_SPACE_CREATE_INFO_EXT};
+    where.renderModel = handle;
+    XrRenderModelAssetCreateInfoEXT from{XR_TYPE_RENDER_MODEL_ASSET_CREATE_INFO_EXT};
+    XrRenderModelAssetEXT asset = XR_NULL_HANDLE;
+    auto model = std::make_unique<Model>();
+    model->handle = handle;
+    bool ok = XR_SUCCEEDED(whose(handle, &ask, &side)) && side == sides[h] &&
+              XR_SUCCEEDED(describe(handle, &about, &properties));
+    from.cacheId = properties.cacheId;
+    // (The file may take the headset a moment: the app asks again.)
+    ok = ok && XR_SUCCEEDED(open(xr.session, &from, &asset));
+    if (ok && properties.animatableNodeCount > 0) {
+      std::vector<XrRenderModelAssetNodePropertiesEXT> parts(properties.animatableNodeCount);
+      XrRenderModelAssetPropertiesGetInfoEXT which{XR_TYPE_RENDER_MODEL_ASSET_PROPERTIES_GET_INFO_EXT};
+      XrRenderModelAssetPropertiesEXT told{XR_TYPE_RENDER_MODEL_ASSET_PROPERTIES_EXT};
+      told.nodePropertyCount = properties.animatableNodeCount;
+      told.nodeProperties = parts.data();
+      ok = XR_SUCCEEDED(names(asset, &which, &told));
+      for (auto& part : parts) model->parts.emplace_back(part.uniqueName, strnlen(part.uniqueName, sizeof(part.uniqueName)));
+    }
+    memcpy(now, properties.cacheId.data, XR_UUID_SIZE_EXT);
+    if (ok && !std::equal(now, now + 2, have)) {
+      XrRenderModelAssetDataGetInfoEXT all{XR_TYPE_RENDER_MODEL_ASSET_DATA_GET_INFO_EXT};
+      XrRenderModelAssetDataEXT data{XR_TYPE_RENDER_MODEL_ASSET_DATA_EXT};
+      ok = XR_SUCCEEDED(read(asset, &all, &data)) && data.bufferCountOutput > 0;
+      if (ok) {
+        bytes.resize(data.bufferCountOutput);
+        data.bufferCapacityInput = data.bufferCountOutput;
+        data.buffer = bytes.data();
+        ok = XR_SUCCEEDED(read(asset, &all, &data));
+      }
+    }
+    ok = ok && XR_SUCCEEDED(place(xr.session, &where, &model->space));
+    if (asset != XR_NULL_HANDLE) close(asset);
+    if (!ok) {
+      drop(handle);
+      bytes.clear();
+      continue;
+    }
+    LOG("Controller model %d, the standard way: %zu bytes, %zu moving parts", h, bytes.size(), model->parts.size());
+    // The graphics thread may still be using the one before, so that goes with the session.
+    xr.modelState = function<PFN_xrGetRenderModelStateEXT>("xrGetRenderModelStateEXT");
+    if (!xr.modelState) model->parts.clear();
+    current[h].store(model.get());
+    std::lock_guard<std::mutex> lock(modelsLock);
+    models.push_back(std::move(model));
+    return true;
+  }
+  return false;
+}
+
+// The same from Meta's own system, which knows only its own controllers. They are placed by the grip.
+bool metaModel(int h, const jlong* have, jlong* now, std::vector<uint8_t>& bytes) {
+  auto list = function<PFN_xrEnumerateRenderModelPathsFB>("xrEnumerateRenderModelPathsFB");
+  auto describe = function<PFN_xrGetRenderModelPropertiesFB>("xrGetRenderModelPropertiesFB");
+  auto load = function<PFN_xrLoadRenderModelFB>("xrLoadRenderModelFB");
+  if (!list || !describe || !load) return false;
+  // A path may only be asked about once the headset has listed it.
+  uint32_t count = 0;
+  if (XR_FAILED(list(xr.session, 0, &count, nullptr)) || count == 0) return false;
+  std::vector<XrRenderModelPathInfoFB> paths(count, {XR_TYPE_RENDER_MODEL_PATH_INFO_FB});
+  if (XR_FAILED(list(xr.session, count, &count, paths.data()))) return false;
+  const XrPath wanted = path(h == 0 ? "/model_fb/controller/left" : "/model_fb/controller/right");
+  bool offered = false;
+  for (uint32_t i = 0; i < count; i++) offered = offered || paths[i].path == wanted;
+  if (!offered) return false;
+
+  XrRenderModelCapabilitiesRequestFB able{XR_TYPE_RENDER_MODEL_CAPABILITIES_REQUEST_FB};
+  able.flags = XR_RENDER_MODEL_SUPPORTS_GLTF_2_0_SUBSET_1_BIT_FB | XR_RENDER_MODEL_SUPPORTS_GLTF_2_0_SUBSET_2_BIT_FB;
+  XrRenderModelPropertiesFB model{XR_TYPE_RENDER_MODEL_PROPERTIES_FB};
+  model.next = &able;
+  XrResult result = describe(xr.session, wanted, &model);
+  if (result != XR_SUCCESS || model.modelKey == XR_NULL_RENDER_MODEL_KEY_FB) {
+    LOG("Controller model %d isn't there (%d)", h, result);
+    return false;
+  }
+  now[0] = static_cast<jlong>(model.modelKey);
+  now[1] = static_cast<jlong>(model.modelVersion);
+  if (std::equal(now, now + 2, have)) return true;
+
+  XrRenderModelLoadInfoFB info{XR_TYPE_RENDER_MODEL_LOAD_INFO_FB};
+  info.modelKey = model.modelKey;
+  XrRenderModelBufferFB buffer{XR_TYPE_RENDER_MODEL_BUFFER_FB};
+  result = load(xr.session, &info, &buffer);
+  if (result == XR_SUCCESS && buffer.bufferCountOutput > 0) {
+    bytes.resize(buffer.bufferCountOutput);
+    buffer.bufferCapacityInput = buffer.bufferCountOutput;
+    buffer.buffer = bytes.data();
+    result = load(xr.session, &info, &buffer);
+  }
+  LOG("Controller model %d: %.*s, version %u, %zu bytes (%d)", h, XR_MAX_RENDER_MODEL_NAME_SIZE_FB, model.modelName,
+      model.modelVersion, bytes.size(), result);
+  if (result != XR_SUCCESS) bytes.clear();
+  return !bytes.empty();
+}
+
 }  // namespace
 
 // The layout of the frame array, which XrHeadset.kt reads.
@@ -919,7 +1085,7 @@ float button(bool live, XrAction action, XrPath hand) {
 //   56 + 104 * hand: a bare hand's 26 joints, each a position and a radius
 //   264 + 8 * hand: valid, pose of the held controller (7)
 static constexpr int GRIPS = 56 + 2 * 4 * XR_HAND_JOINT_COUNT_EXT;
-static constexpr int FRAME_SIZE = GRIPS + 2 * 8;
+static constexpr int FRAME_SIZE = GRIPS + 2 * 8 + 2 * 2;
 
 extern "C" {
 
@@ -968,6 +1134,7 @@ JNIEXPORT jint JNICALL Java_app_stormlight_xr_XrNative_poll(JNIEnv*, jclass) {
         xr.recentred = true;
         break;
       case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
+      case XR_TYPE_EVENT_DATA_INTERACTION_RENDER_MODELS_CHANGED_EXT:
         xr.controllersChanged = true;
         break;
       default:
@@ -1034,6 +1201,8 @@ JNIEXPORT jboolean JNICALL Java_app_stormlight_xr_XrNative_beginFrame(JNIEnv* en
     int held = 0;
     bool bare = live && readHand(h, aimed, headValid ? &head : nullptr, &pose, &held,
                                  out + 56 + 4 * XR_HAND_JOINT_COUNT_EXT * h);
+    // A bare hand out of sight still "points" from where it was last seen: that isn't a controller.
+    aimed = aimed && !bare && holdsController(h);
     if (aimed || bare) {
       at[0] = 1;
       putPose(at + 1, pose);
@@ -1042,9 +1211,16 @@ JNIEXPORT jboolean JNICALL Java_app_stormlight_xr_XrNative_beginFrame(JNIEnv* en
       for (int b = 0; b < 5; b++)
         if (button(live, xr.buttons[b], hand) > 0) held |= 1 << b;
     at[8] = live ? static_cast<float>(held) : -1;
-    if (live && !bare && ::locate(xr.hands[h].grip, &pose)) {
+    const Model* model = current[h].load();
+    if (aimed && ::locate(model ? model->space : xr.hands[h].grip, &pose)) {
       out[GRIPS + 8 * h] = 1;
       putPose(out + GRIPS + 8 * h + 1, pose);
+    }
+    for (int p = 0; p < 2; p++) {
+      XrActionStateFloat pull{XR_TYPE_ACTION_STATE_FLOAT};
+      XrActionStateGetInfo which = request(xr.pulls[p], hand);
+      if (live && XR_SUCCEEDED(xrGetActionStateFloat(xr.session, &which, &pull)) && pull.isActive)
+        out[GRIPS + 16 + 2 * h + p] = pull.currentState;
     }
     int swiped = 0;
     if (bare && xr.swipes)
@@ -1112,59 +1288,71 @@ JNIEXPORT void JNICALL Java_app_stormlight_xr_XrNative_release(JNIEnv*, jclass, 
 }
 
 // The headset's own model of the controller in hand [h], as a binary glTF file, or null when it has none
-// (yet). [known] holds the model the app has already, as its key and version, and is brought up to date;
-// an empty array says that is still the right one. Slow: not for the graphics thread.
+// (yet). [known] holds the model the app has already, as two numbers that name it, and is brought up to date; an
+// empty array says that is still the right one. Slow: not for the graphics thread.
 JNIEXPORT jbyteArray JNICALL Java_app_stormlight_xr_XrNative_loadModel(JNIEnv* env, jclass, jint h, jlongArray known) {
-  if (!xr.renderModels || h < 0 || h > 1) return nullptr;
-  auto list = function<PFN_xrEnumerateRenderModelPathsFB>("xrEnumerateRenderModelPathsFB");
-  auto describe = function<PFN_xrGetRenderModelPropertiesFB>("xrGetRenderModelPropertiesFB");
-  auto load = function<PFN_xrLoadRenderModelFB>("xrLoadRenderModelFB");
-  if (!list || !describe || !load) return nullptr;
-  // A path may only be asked about once the headset has listed it.
-  uint32_t count = 0;
-  if (XR_FAILED(list(xr.session, 0, &count, nullptr)) || count == 0) return nullptr;
-  std::vector<XrRenderModelPathInfoFB> paths(count, {XR_TYPE_RENDER_MODEL_PATH_INFO_FB});
-  if (XR_FAILED(list(xr.session, count, &count, paths.data()))) return nullptr;
-  const XrPath wanted = path(h == 0 ? "/model_fb/controller/left" : "/model_fb/controller/right");
-  bool offered = false;
-  for (uint32_t i = 0; i < count; i++) offered = offered || paths[i].path == wanted;
-  if (!offered) return nullptr;
-
-  XrRenderModelCapabilitiesRequestFB able{XR_TYPE_RENDER_MODEL_CAPABILITIES_REQUEST_FB};
-  able.flags = XR_RENDER_MODEL_SUPPORTS_GLTF_2_0_SUBSET_1_BIT_FB | XR_RENDER_MODEL_SUPPORTS_GLTF_2_0_SUBSET_2_BIT_FB;
-  XrRenderModelPropertiesFB model{XR_TYPE_RENDER_MODEL_PROPERTIES_FB};
-  model.next = &able;
-  XrResult result = describe(xr.session, wanted, &model);
-  if (result != XR_SUCCESS || model.modelKey == XR_NULL_RENDER_MODEL_KEY_FB) {
-    LOG("Controller model %d isn't there (%d)", h, result);
-    return nullptr;
-  }
+  if (h < 0 || h > 1) return nullptr;
   jlong have[2] = {};
   env->GetLongArrayRegion(known, 0, 2, have);
-  const jlong now[2] = {static_cast<jlong>(model.modelKey), static_cast<jlong>(model.modelVersion)};
-  if (have[0] == now[0] && have[1] == now[1]) return env->NewByteArray(0);
-
-  XrRenderModelLoadInfoFB info{XR_TYPE_RENDER_MODEL_LOAD_INFO_FB};
-  info.modelKey = model.modelKey;
-  XrRenderModelBufferFB buffer{XR_TYPE_RENDER_MODEL_BUFFER_FB};
-  result = load(xr.session, &info, &buffer);
-  if (result != XR_SUCCESS || buffer.bufferCountOutput == 0) {
-    LOG("Controller model %d wouldn't load (%d)", h, result);
-    return nullptr;
+  jlong now[2] = {};
+  std::vector<uint8_t> bytes;
+  bool found = xr.standardModels && standardModel(h, have, now, bytes);
+  if (!found) {
+    current[h].store(nullptr);
+    found = xr.renderModels && metaModel(h, have, now, bytes);
   }
-  std::vector<uint8_t> bytes(buffer.bufferCountOutput);
-  buffer.bufferCapacityInput = static_cast<uint32_t>(bytes.size());
-  buffer.buffer = bytes.data();
-  result = load(xr.session, &info, &buffer);
-  LOG("Controller model %d: %.*s, version %u, %u bytes (%d)", h, XR_MAX_RENDER_MODEL_NAME_SIZE_FB, model.modelName,
-      model.modelVersion, buffer.bufferCountOutput, result);
-  if (result != XR_SUCCESS || buffer.bufferCountOutput == 0) return nullptr;
-  const jsize size = static_cast<jsize>(std::min<size_t>(buffer.bufferCountOutput, bytes.size()));
-  jbyteArray file = env->NewByteArray(size);
+  if (!found) return nullptr;
+  jbyteArray file = env->NewByteArray(static_cast<jsize>(bytes.size()));
   if (!file) return nullptr;
-  env->SetByteArrayRegion(file, 0, size, reinterpret_cast<const jbyte*>(bytes.data()));
+  env->SetByteArrayRegion(file, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<const jbyte*>(bytes.data()));
   env->SetLongArrayRegion(known, 0, 2, now);
   return file;
+}
+
+// A KTX2 picture as RGBA, or null.
+JNIEXPORT jbyteArray JNICALL Java_app_stormlight_xr_XrNative_readKtx(JNIEnv* env, jclass, jbyteArray file, jintArray size) {
+  std::vector<uint8_t> bytes(env->GetArrayLength(file)), rgba;
+  env->GetByteArrayRegion(file, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+  uint32_t width = 0, height = 0;
+  if (!readKtx(bytes.data(), bytes.size(), rgba, width, height)) return nullptr;
+  const jint both[2] = {static_cast<jint>(width), static_cast<jint>(height)};
+  env->SetIntArrayRegion(size, 0, 2, both);
+  jbyteArray result = env->NewByteArray(static_cast<jsize>(rgba.size()));
+  if (result) env->SetByteArrayRegion(result, 0, static_cast<jsize>(rgba.size()), reinterpret_cast<const jbyte*>(rgba.data()));
+  return result;
+}
+
+// The names of the parts of hand [h]'s model that the headset moves, in the order modelState gives them.
+JNIEXPORT jobjectArray JNICALL Java_app_stormlight_xr_XrNative_modelParts(JNIEnv* env, jclass, jint h) {
+  const Model* model = current[h].load();
+  const jsize count = model ? static_cast<jsize>(model->parts.size()) : 0;
+  jobjectArray names = env->NewObjectArray(count, env->FindClass("java/lang/String"), nullptr);
+  for (jsize i = 0; i < count; i++) env->SetObjectArrayElement(names, i, env->NewStringUTF(model->parts[i].c_str()));
+  return names;
+}
+
+// Where those parts are: for each, whether it shows and its pose (7). Returns how many there are.
+JNIEXPORT jint JNICALL Java_app_stormlight_xr_XrNative_modelState(JNIEnv* env, jclass, jint h, jfloatArray out) {
+  const Model* model = current[h].load();
+  if (!model || model->parts.empty()) return 0;
+  const size_t count = model->parts.size();
+  static std::vector<XrRenderModelNodeStateEXT> states;
+  static std::vector<float> values;
+  states.assign(count, {});
+  XrRenderModelStateGetInfoEXT info{XR_TYPE_RENDER_MODEL_STATE_GET_INFO_EXT};
+  info.displayTime = xr.time;
+  XrRenderModelStateEXT state{XR_TYPE_RENDER_MODEL_STATE_EXT};
+  state.nodeStateCount = static_cast<uint32_t>(count);
+  state.nodeStates = states.data();
+  if (static_cast<size_t>(env->GetArrayLength(out)) < count * 8 || XR_FAILED(xr.modelState(model->handle, &info, &state)))
+    return 0;
+  values.resize(count * 8);
+  for (size_t i = 0; i < count; i++) {
+    values[i * 8] = states[i].isVisible ? 1 : 0;
+    putPose(&values[i * 8 + 1], states[i].nodePose);
+  }
+  env->SetFloatArrayRegion(out, 0, static_cast<jsize>(count * 8), values.data());
+  return static_cast<jint>(count);
 }
 
 // The headset's model of hand [h] as triangles in the cinema, [matrix] being the way there. Each corner
@@ -1364,6 +1552,8 @@ JNIEXPORT void JNICALL Java_app_stormlight_xr_XrNative_destroy(JNIEnv* env, jcla
     eglTerminate(xr.display);
   }
   if (xr.activity) env->DeleteGlobalRef(xr.activity);
+  for (auto& one : current) one.store(nullptr);
+  models.clear();
   xr = State();
 }
 

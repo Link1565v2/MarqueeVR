@@ -44,6 +44,21 @@ import app.stormlight.AppModel
 import app.stormlight.BrowseState
 import app.stormlight.update.Updates
 
+/** Settings that depend on the PC's system: [switches], and how the Steam row is put. */
+class PcSettings(val switches: List<PcSwitch> = emptyList(), val steamTitle: String = "Add to Steam again")
+
+/** An on/off row: [about] says what on and off mean. */
+class PcSwitch(val title: String, val about: (Boolean) -> String, val icon: ImageVector, private val read: () -> Boolean, private val write: (Boolean) -> Unit) {
+  /** As it was last read or set here. */
+  internal var on by mutableStateOf(read())
+    private set
+
+  internal fun flip() {
+    write(!on)
+    on = read()
+  }
+}
+
 /**
  * The app's own settings, kept off the front of the menu so that stays about what there is to watch: sound,
  * the menu's colour, which libraries show, and the Plex server and sign-in.
@@ -54,6 +69,7 @@ internal fun SettingsPage(
     model: AppModel,
     sound: Boolean,
     steam: (() -> Boolean)?,
+    pc: PcSettings,
     plain: Boolean,
     /** No Plex server is open: nothing of Plex's to set. */
     signedOut: Boolean,
@@ -101,12 +117,15 @@ internal fun SettingsPage(
     if (!LocalCompact.current) {
       SettingRow("Controller buttons", "Choose what each button does", Icons.Default.SportsEsports) { onOpen(SidePage.Buttons) }
     }
+    for (switch in pc.switches) {
+      SettingRow(switch.title, switch.about(switch.on), switch.icon, state = if (switch.on) "On" else "Off") { switch.flip() }
+    }
     if (steam != null) {
       // Null until pressed, then whether the PC could start it.
       var asked by remember { mutableStateOf<Boolean?>(null) }
       Label("Steam", Modifier.padding(start = 4.dp, top = 16.dp), size = 14, color = Palette.Muted)
       SettingRow(
-          "Add to Steam again",
+          pc.steamTitle,
           when (asked) {
             null -> "Puts StormLight and its artwork back in your Steam library"
             true -> "Started: a message on your desktop says how it went"

@@ -1,17 +1,20 @@
 package app.stormlight.xr
 
 import android.app.Activity
+import android.util.Log
 import app.stormlight.TestBuild
 import app.stormlight.cinema.CinemaLayout
+import app.stormlight.cinema.PadButton
 import app.stormlight.cinema.PadMap
+import app.stormlight.cinema.Posture
 import app.stormlight.cinema.ScreenPlacement
 import app.stormlight.cinema.Stereo
 import app.stormlight.cinema.V3
 import app.stormlight.party.Head
 import app.stormlight.scene.HandInput
 import app.stormlight.scene.HandShape
+import app.stormlight.scene.LoadedModel
 import app.stormlight.scene.ModelFile
-import app.stormlight.scene.Pixels
 import app.stormlight.scene.Ray
 import app.stormlight.scene.EyeView
 import app.stormlight.scene.gl.GL_FRAMEBUFFER
@@ -71,6 +74,14 @@ object XrNative {
   /** The headset's own model of a controller, as a glTF file (see xr.cpp). Slow, on a thread of its own. */
   @JvmStatic external fun loadModel(hand: Int, known: LongArray): ByteArray?
 
+  /** The names of the parts of a controller's model that the headset moves, and where they are now (see xr.cpp). */
+  @JvmStatic external fun modelParts(hand: Int): Array<String>
+
+  @JvmStatic external fun modelState(hand: Int, out: FloatArray): Int
+
+  /** A KTX2 picture as RGBA, the top row first, or null. [size] gets its width and height. */
+  @JvmStatic external fun readKtx(file: ByteArray, size: IntArray): ByteArray?
+
   /** [screen]: where the film's own layer goes, or null when it isn't used. */
   @JvmStatic external fun endFrame(drawn: Boolean, room: Boolean, screen: FloatArray?): Boolean
 
@@ -86,7 +97,7 @@ class HeadsetException(message: String) : Exception(message)
  * coordinates are turned into "head at the seat, facing the screen".
  */
 class XrHeadset(activity: Activity) {
-  private val controllerModels = ControllerModels(activity.getExternalFilesDir(null).takeIf { TestBuild.on })
+  private val controllerModels = controllerModels(activity.getExternalFilesDir(null).takeIf { TestBuild.on })
 
   val name: String
   val passthrough: Boolean
@@ -119,7 +130,7 @@ class XrHeadset(activity: Activity) {
     private set
 
   private var anchor: Matrix4f? = null
-  private val frame = FloatArray(GRIPS + 2 * 8)
+  private val frame = FloatArray(GRIPS + 2 * 8 + 2 * 2)
 
   init {
     XrNative.create(activity)?.let {
@@ -151,6 +162,23 @@ class XrHeadset(activity: Activity) {
   var facingFor: Any? = null
 
   private var headPose: Matrix4f? = null
+
+  /** Whether the viewer is somewhere people stand. */
+  var standing = false
+
+  private val posture = Posture()
+
+  /**
+   * Where people stand, the viewer's eyes are at standing height whether they really stand or sit. Should they get
+   * up or sit down there, that is measured again: added to the height they have already, it would make a giant of them.
+   */
+  private fun followPosture() {
+    val anchor = anchor ?: return
+    val head = headPose ?: return
+    if (!standing) return posture.reset()
+    val up = Matrix4f(anchor).mul(head).getTranslation(Vector3f()).y
+    if (posture.changed(up, System.nanoTime() / 1_000_000)) this.anchor = Matrix4f().translation(0f, -up, 0f).mul(anchor)
+  }
 
   /** Which way the head's up and forward point in the room, for the developer capture's log. */
   fun headDirections(): String {
@@ -191,7 +219,7 @@ class XrHeadset(activity: Activity) {
       split: () -> Stereo = { Stereo.Mono },
   ) {
     if (!XrNative.beginFrame(frame)) throw HeadsetException(XrNative.error())
-    if (anchor == null) anchor = measureAnchor()
+    if (anchor == null) anchor = measureAnchor() else followPosture()
     readInput(eye())
     prepare()
     // The sticks may have turned or moved the viewer in prepare: put the controllers where they
@@ -236,12 +264,46 @@ class XrHeadset(activity: Activity) {
   }
 
   /** A new model of the controller in [hand], once, when the headset has one. While it is held. */
-  fun newModel(hand: Int): Pair<ModelFile, List<Pixels?>>? =
-      if (frame[GRIPS + 8 * hand] > 0) controllerModels.take(hand) else null
+  fun newModel(hand: Int): LoadedModel? =
+      if (frame[GRIPS + 8 * hand] > 0) controllerModels.take(hand)?.also {
+        parts[hand] = XrNative.modelParts(hand)
+        logAim(hand)
+      } else null
+
+  /** For checking that a model points where its controller does: that way, seen from where it is held. */
+  private fun logAim(hand: Int) {
+    if (!TestBuild.on || frame[32 + 12 * hand] == 0f) return
+    val aim = pose(GRIPS + 8 * hand + 1).invert().mul(pose(32 + 12 * hand + 1))
+    val way = aim.transformDirection(Vector3f(0f, 0f, -1f))
+    val at = aim.getTranslation(Vector3f())
+    Log.i("StormLightXr", "Controller $hand points %.2f %.2f %.2f from %.3f %.3f %.3f".format(way.x, way.y, way.z, at.x, at.y, at.z))
+  }
 
   /** Where the controller in [hand] is held, for its model, or null when that isn't known. */
   fun heldAt(hand: Int, eye: Vector3f): Matrix4f? =
       if (frame[GRIPS + 8 * hand] > 0) worldFromLocal(eye).mul(pose(GRIPS + 8 * hand + 1)) else null
+
+  private val parts = Array(2) { emptyArray<String>() }
+  private var states = FloatArray(0)
+
+  /** Where the buttons and such of the controller in [hand] are, by name: the headset says, or [model] is moved here. */
+  fun movedParts(hand: Int, model: ModelFile?): Map<String, Matrix4f?> {
+    val names = parts[hand]
+    if (names.isEmpty()) return pressed(hand, model)
+    if (states.size < names.size * 8) states = FloatArray(names.size * 8)
+    if (XrNative.modelState(hand, states) != names.size) return emptyMap()
+    return names.withIndex().associate { (i, name) -> name to if (states[i * 8] > 0) pose(i * 8 + 1, states) else null }
+  }
+
+  private fun pressed(hand: Int, model: ModelFile?): Map<String, Matrix4f?> {
+    val at = 32 + 12 * hand
+    val held = frame[at + 8].toInt().coerceAtLeast(0) // (-1: another app has the controllers.)
+    fun down(button: PadButton) = if (held and button.bit != 0) 1f else 0f
+    val pulls = GRIPS + 2 * 8 + 2 * hand
+    return model?.pressed(
+        trigger = frame[pulls], grip = frame[pulls + 1], main = down(PadButton.Lower), back = down(PadButton.Upper),
+        stick = down(PadButton.Stick), x = frame[at + 9], y = frame[at + 10]).orEmpty()
+  }
 
   private val thumbs = IntArray(2)
 
@@ -286,7 +348,7 @@ class XrHeadset(activity: Activity) {
   }
 
   /** The pose of 7 floats at [at]: position, then orientation. */
-  private fun pose(at: Int): Matrix4f =
+  private fun pose(at: Int, frame: FloatArray = this.frame): Matrix4f =
       Matrix4f()
           .translationRotate(
               frame[at], frame[at + 1], frame[at + 2],

@@ -157,7 +157,8 @@ class UpdatesTest {
   @Test fun eachVersionTakesItsOwnFile() {
     val v = AppVersion.parse("0.2.0")!!
     assertEquals(
-        listOf("StormLight-Setup-0.2.0.exe", "StormLight-Quest-0.2.0.apk", "StormLight-OpenXR-0.2.0.apk", "StormLight-Phone-0.2.0.apk"),
+        listOf("StormLight-Setup-0.2.0.exe", "StormLight-Quest-0.2.0.apk", "StormLight-OpenXR-0.2.0.apk", "StormLight-Phone-0.2.0.apk",
+            "StormLight-Linux-0.2.0.deb", "StormLight-Linux-0.2.0.pkg.tar.zst", "StormLight-Linux-0.2.0.tar.gz"),
         UpdateKind.entries.map { it.fileName(v) })
     assertEquals(
         "https://github.com/Link1565v2/StormLight-Public/releases/download/v0.2.0/StormLight-Phone-0.2.0.apk",

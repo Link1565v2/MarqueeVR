@@ -42,6 +42,8 @@ sourceSets["main"].resources.srcDir("../quest/src/shaders")
 val JCEF_MAVEN = "152.0.6"
 val JCEF_BUILD = "jcef-17e805a+cef-152.0.6+g708dc14+chromium-152.0.7977.83"
 val jcefNatives by configurations.creating
+val linuxNatives by configurations.creating { isTransitive = true }
+val linuxJcef by configurations.creating { isTransitive = false }
 
 dependencies {
   implementation(project(":core"))
@@ -65,6 +67,12 @@ dependencies {
     exclude(group = "me.friwi", module = "gluegen-rt")
   }
   jcefNatives("me.friwi:jcef-natives-windows-amd64:$JCEF_BUILD")
+
+  // The same for Linux, in place of the Windows parts (see stageLinux).
+  linuxNatives(platform(libs.lwjgl.bom))
+  for (module in listOf("lwjgl", "lwjgl-glfw", "lwjgl-opengl", "lwjgl-openxr")) linuxNatives("org.lwjgl:$module::natives-linux")
+  linuxNatives(libs.compose.desktop.linux)
+  linuxJcef("me.friwi:jcef-natives-linux-amd64:$JCEF_BUILD")
 }
 
 /** Chromium's own files, unpacked once here rather than on the viewer's PC the first time (see JCEF_BUILD). */
@@ -127,6 +135,29 @@ val packageApp by
         into("runtime")
         // Debug files and the like that this app never uses (Chromium is in jcef, not the runtime).
         exclude("**/*cef*", "**/*.pak", "**/locales/**", "**/*.pdb", "**/src.zip", "include/**")
+      }
+      duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    }
+
+/**
+ * The parts of the Linux version that Gradle knows: its jars and Chromium, still packed. The Java runtime comes from
+ * tools/get-linux-java.ps1, and desktop/installer/make-linux.py makes the packages of it all.
+ */
+val stageLinux by
+    tasks.registering(Sync::class) {
+      into(layout.buildDirectory.dir("linux"))
+      from(tasks.jar) { into("lib") }
+      from(configurations.runtimeClasspath) {
+        into("lib")
+        exclude("*-natives-windows.jar", "skiko-awt-runtime-windows-*", "desktop-jvm-windows-*")
+      }
+      from(linuxNatives) {
+        into("lib")
+        include("*-natives-linux.jar", "skiko-awt-runtime-linux-*")
+      }
+      from({ zipTree(linuxJcef.singleFile) }) {
+        include("*.tar.gz")
+        rename { "jcef.tar.gz" }
       }
       duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     }

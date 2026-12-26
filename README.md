@@ -74,7 +74,7 @@ More help: [phones and tablets](docs/GUIDE.md#phones-and-tablets-early).
 
 ## What you can do
 
-- **Choose your cinema:** a modern hall, a 1920s picture palace, a giant curved screen, a private lounge or a drive-in. Sit in any seat.
+- **Choose your cinema:** a modern hall, a 1920s picture palace, a giant curved screen, a private lounge, a drive-in, a city rooftop, a living room with a 100-inch TV or a small music club where you stand by the stage. Sit in any seat.
 - **Watch together:** up to seven friends join you, see and hear each other, and the film stays in step for everyone.
 - **Throw tomatoes and popcorn** at the screen, or at your friends.
 - **Watch 3D, 180° and 360° videos.**

@@ -5,7 +5,7 @@
 New here? The [front page](../README.md) has the short version and how to get started.
 
 > **If you have version 0.2.0:** this guide follows the newest code, which is ahead of that release. Not in 0.2.0:
-> [Updates](#updates), [Play your own files](#play-your-own-files), [Photos](#photos) and
+> [Linux](#install-on-linux), [Updates](#updates), [Play your own files](#play-your-own-files), [Photos](#photos) and
 > [History and incognito](#history-and-incognito). In 0.2.0 the settings folder on PC is `%APPDATA%\MarqueeVR`, and the room
 > address for [nginx](#nginx-and-cloudflare) is `/marquee`.
 
@@ -13,7 +13,7 @@ New here? The [front page](../README.md) has the short version and how to get st
 
 - [What it does](#what-it-does)
 - Installing: [Quest](#install-on-quest), [other standalone headsets](#other-standalone-headsets-early),
-  [phones and tablets](#phones-and-tablets-early), [PC](#install-on-pc), [updates](#updates)
+  [phones and tablets](#phones-and-tablets-early), [PC](#install-on-pc), [Linux](#install-on-linux), [updates](#updates)
 - PC extras: [without a headset](#without-a-headset), [Steam and Virtual Desktop](#from-steam-or-virtual-desktop),
   [passthrough on Index](#passthrough-on-index)
 - Using it: [controls](#controls), [your own files](#play-your-own-files), [photos](#photos),
@@ -28,7 +28,8 @@ New here? The [front page](../README.md) has the short version and how to get st
 Watch your Plex library in a virtual cinema. There are two versions with the same screens and features:
 
 - **Quest**: runs on the headset by itself. Install it with SideQuest.
-- **PC**: runs on Windows with SteamVR, for Valve Index and other PC headsets.
+- **PC**: runs on Windows with SteamVR, for Valve Index and other PC headsets, and on [Linux](#install-on-linux)
+  (early, and tested on Debian only).
 
 With no headset there is still a way in: the PC version works with a mouse and keyboard, and **StormLight** for Android
 phones and tablets has the same menus and plays the film full screen (see [Phones and tablets](#phones-and-tablets-early)).
@@ -40,12 +41,23 @@ StormLight is free software under the [AGPL-3.0](../LICENSE): if you run a chang
 ## What it does
 
 - Sign in with a code at plex.tv/link, then browse, search, resume and mark as watched.
-- Five cinemas. Sit in any seat, or any car at the drive-in, by pointing at it:
+- Eight cinemas. Sit in any seat, or any car at the drive-in, by pointing at it:
   - **Classic**: a modern hall with padded walls and soft lighting.
   - **Palace**: a gilded 1920s picture house with balconies and a chandelier.
   - **Giant screen**: steep stadium seating in front of a curved screen 26 metres wide.
   - **Lounge**: a private screening room with leather recliners.
   - **Drive-in**: an open car under the stars, parked near a purple ute.
+  - **City rooftop**: loungers, beanbags, deckchairs and sofas on a terrace above the city, with the screen on tall steel legs.
+    In a room, someone whose StormLight is too old to have it keeps the place they were in; the film still plays along.
+  - **Living room**: an ordinary home in the evening, with a couch, armchairs and kitchen stools round a 100-inch TV.
+    The TV is always 16:9, so wide films have black bars inside its frame. **Screen size** makes the whole TV bigger or
+    smaller, and at 100% it is a true 100 inches; **Screen curve** makes it a curved TV. As with the rooftop, someone in a
+    room whose StormLight is too old to have it keeps the place they were in.
+  - **Music club**: a small, scruffy gig venue with a band's gear on the stage and the screen behind it. You stand here:
+    at the barrier, on the floor, at the bar or by the mixing desk. Point at a spot on the floor to move there. You see it
+    from standing height even on your sofa, and your friends stand too. The coloured stage lights dim for a film. As with
+    the rooftop, someone in a room with you needs a version that has it: with an older one they stay in the place they had, and
+    the film still plays in step.
 - **Starlight**: a screen on a hillside under the night sky.
 - **Black void** and **Passthrough**: just a plain floating screen, in darkness or in your own room.
 - Watch together: friends sit in the same cinema, see and hear each other, throw things at each other, and the film
@@ -117,6 +129,8 @@ copy and its settings over by itself.
 
 - **PC:** StormLight closes, updates and opens again. Your settings, shortcuts and Steam entry stay as they are. The copy
   unzipped from `StormLight-PC` updates the same way.
+- **Linux:** a copy put in by apt or pacman is theirs to change, so **Update** opens the download page and tells you the
+  command to run. The `.tar.gz` copy updates itself, as on Windows.
 - **Quest, OpenXR and phone:** the first time, Android asks you to allow StormLight to install apps. After that, Android 12
   to 16 can update it without asking again, and other versions ask each time. StormLight closes to update, and Android doesn't let it
   open itself again, so open it from your apps. On phones with Google Play, Play Protect may also ask to scan the new version. This hasn't been tried on a headset yet: if yours doesn't allow it,
@@ -208,6 +222,79 @@ SteamVR doesn't give apps passthrough on Index. A free add-on does:
 [OpenXR SteamVR Passthrough](https://github.com/Rectus/openxr-steamvr-passthrough). It is made by someone else and is
 still a beta, so read its notes first. With it installed, **Passthrough** appears in the list of places.
 
+## Install on Linux
+
+> **Please read first:** StormLight is developed for Windows first, and the Linux version has been tested on Debian only.
+> Expect rough edges, more so on Arch and other systems. If something doesn't work,
+> [report it](https://github.com/Link1565v2/StormLight-Public/issues): see [Reporting a Linux problem](#reporting-a-linux-problem).
+
+That testing was on Debian 13, on a virtual screen without a graphics card. The Arch package has only had short automated checks: it installs,
+opens, plays a film and uninstalls. **Nobody has yet tried a real headset, SteamVR for Linux, or a real desktop with it**: VR has
+only met Monado's simulated headset. You need a 64-bit Intel or AMD PC, with OpenGL 4.5.
+
+Install it with your system's own software installer (double-click the file) or with a command. Stay online: it fetches
+libmpv, which plays the films.
+
+**Debian 12 or newer, Ubuntu 22.04 or newer, and Mint 21 or newer** (only Debian 13 has been tested): download `StormLight-Linux-<version>.deb`, then
+
+```sh
+sudo apt install ./StormLight-Linux-*.deb
+```
+
+**Arch, Manjaro and their relatives** (not fully tested): download `StormLight-Linux-<version>.pkg.tar.zst`, then
+
+```sh
+sudo pacman -U StormLight-Linux-*.pkg.tar.zst
+```
+
+The release's `PKGBUILD` makes the same package with `makepkg -si`.
+
+**Anything else, or without an administrator** (SteamOS keeps its system read-only, say): unpack `StormLight-Linux-<version>.tar.gz` and run
+its `install.sh`, which puts it in your home folder and your menu. It says which system parts are missing. Films need libmpv,
+which the first two bring by themselves and this one doesn't.
+
+Then open **StormLight** from your applications menu, or a terminal:
+
+| | |
+|---|---|
+| `stormlight` | Open it |
+| `stormlight --window` | On the monitor this once, without looking for a headset |
+| `stormlight --play` | With the headset, and wait until it closes (for Steam) |
+| `stormlight --background` | Only the tray icon, passing friends on to your rooms |
+| `stormlight --steam` | Put it in your Steam library, with its artwork |
+| `stormlight --quit` | Close all of it |
+
+It works as the [PC version](#install-on-pc) does, with these differences:
+
+- **Headsets:** there is nothing to set for SteamVR. StormLight uses it whenever it's running, or when no other VR software
+  is set as active, without changing what your other VR apps use. Otherwise it uses the active OpenXR runtime, such as Monado (or WiVRn,
+  which is built on it). To choose for yourself, set `XR_RUNTIME_JSON`.
+  It talks to VR software through X11, which on a Wayland desktop means XWayland. Nearly every desktop has it.
+- **The tray icon:** GNOME shows none without an extension. The tray's two switches are therefore in **Settings** too: **Use a
+  VR headset** and **Start when I sign in**.
+- **Sound:** it plays through PulseAudio, or PipeWire standing in for it.
+- **Rooms:** if you have a firewall, allow TCP port 8790 for rooms yourself. StormLight doesn't change it.
+- **Where things are:** settings in `~/.config/stormlight`, messages in `~/.local/state/stormlight`, and what can be fetched
+  again in `~/.cache/stormlight`, or wherever your `XDG_` variables say.
+- **Your sign-ins** are encrypted with a key kept in a file only you can read (`~/.local/state/stormlight/settings.key`). That stops other
+  users of the PC, and a copy of the settings file alone is useless. Unlike on Windows, it doesn't stop someone who has your
+  whole home folder or the unencrypted disk.
+
+To remove it: `sudo apt remove stormlight`, `sudo pacman -R stormlight`, or `~/.local/share/stormlight-app/uninstall.sh`. Your settings
+stay until you delete the folders above. If you turned on **Start when I sign in**, turn it off first, or delete
+`~/.config/autostart/stormlight.desktop`.
+
+### Reporting a Linux problem
+
+Open an [issue](https://github.com/Link1565v2/StormLight-Public/issues) and say:
+
+- your Linux and its version, your desktop (GNOME, KDE...), and whether it runs on Wayland or X11
+- your graphics card and driver, and your headset and VR software if it's about VR
+- what `stormlight --version` says, which file you installed, what you did and what happened
+
+Add `log.txt` and `tray-log.txt` from `~/.local/state/stormlight`. Issues are public, so look through them first and take out
+anything private, such as names and addresses. Never attach `settings.key` or `settings.dat`: together they hold your sign-ins.
+
 ## Controls
 
 These are the usual controller buttons. **Settings › Controller buttons** changes what each one does, for each hand.
@@ -218,7 +305,9 @@ The player bar hides by itself after 6 seconds; **Settings › Player bar** chan
 | Select | Trigger | Left click |
 | Show the player bar | A or X (hand tracking: pinch with the middle finger, again to hide it) | Middle click (again to hide it) |
 | Lock bare hands, so gestures do nothing | Hold a middle-finger pinch for a second, again to unlock. Or Hand gestures in the settings. Nothing on the menus is pressed while locked; snacks can still be picked up and thrown | |
-| Hide the jump line, then the player bar, or go back | B or Y, or the arrow next to the × | Right click, Esc, or the arrow |
+| Hide the jump line, then the player bar, or go back | B or Y, or the × on the bar | Right click, Esc, or the × |
+| Open the menu while a film or a song carries on | **Menu** on the player bar; **Small player** in the menu goes back to the bar | The same |
+| Stop the film or the song | **Stop** on the player bar | The same |
 | Play or pause | Button on the player bar | Space |
 | Back 10 s, forward 30 s | Buttons on the player bar | Left, right |
 | Scroll menus | Point at them, stick up or down | Wheel |
@@ -292,7 +381,7 @@ Photos show on the cinema screen, from a Plex photo library or from [Files](#pla
 ## Watch together
 
 One person hosts a room from their Quest or PC, and up to seven friends join it. Everyone sits in the host's
-cinema and sees the others in their seats. Voices come from where each person sits. Only the host controls
+cinema and sees the others in their seats (or on their feet, in the music club). Voices come from where each person sits. Only the host controls
 playback: they pick the film, pause and skip, and guests' player bars say so. In places without seats (Starlight,
 Black void, Passthrough) everyone stands in one row, the host in the middle, and everyone sees the same row. A
 headset without passthrough shows a host's Passthrough as Black void. Small timing differences are fixed
@@ -461,7 +550,7 @@ settings and sign-ins, and never looks for updates. Everything else is the relea
 Don't publish these: they're for your own devices.
 
 To test without a Plex account, run `python tools/fake_plex.py <folder for test films> 8799` (needs ffmpeg) and start
-the PC app with `--account http://127.0.0.1:8799/api/v2 --data <settings folder>`.
+the PC app with `--account http://127.0.0.1:8799/api/v2 --data <settings folder>`. A test like this makes no sound; add `--sound on` to hear it.
 
 ### The artwork
 
@@ -482,13 +571,41 @@ start the PC app with `--updates http://127.0.0.1:8798`.
 After `.\gradlew :desktop:packageApp`, run `desktop\installer\make-setup.ps1`. It builds `StormLight.exe` and
 `dist\StormLight-Setup-0.2.0.exe` with the C# compiler that comes with Windows, so nothing else is needed.
 
+### The Linux packages
+
+On Windows or Linux, with Python 3 (the Java runtime is only fetched once):
+
+```powershell
+./tools/get-linux-java.ps1
+```
+
+```powershell
+./gradlew :desktop:stageLinux
+```
+
+```powershell
+python desktop/installer/make-linux.py
+```
+
+It puts `StormLight-Linux-<version>.deb`, `.pkg.tar.zst` and `.tar.gz` in `dist`, with a `PKGBUILD` for the last. Attach all four to the
+release under those names: the update check and the `PKGBUILD` look for them. `--test` makes StormLight Test.
+
 ## Other people's work
 
 The PC version plays video with [libmpv](https://mpv.io). The build used here includes GPL parts, so follow the GPL if
-you pass the PC app on to others.
+you pass the PC app on to others. The Linux version has none inside: it uses your system's own.
+
+The PC version draws web pages with [Chromium](https://www.chromium.org) (BSD and others) through
+[JCEF](https://github.com/chromiumembedded/java-cef) (BSD), packed by [jcefmaven](https://github.com/jcefmaven/jcefmaven) (Apache-2.0).
+The Linux version brings its own Java, [Eclipse Temurin](https://adoptium.net) (GPL version 2 with the Classpath Exception; its
+notices are in `runtime/legal`).
 
 The headset and phone versions play what Android can't with [libmpv-android](https://github.com/jarnedemeulemeester/libmpv-android),
 which holds mpv and FFmpeg under the GPL, version 3 or later. Follow it if you pass those apps on.
+
+The OpenXR version reads the colours of the Quest's controllers with
+[Basis Universal](https://github.com/BinomialLLC/basis_universal) (Apache-2.0) and
+[Zstandard](https://github.com/facebook/zstd) (BSD).
 
 Network shares are read with [smbj](https://github.com/hierynomus/smbj) (Apache-2.0), which uses
 [Bouncy Castle](https://www.bouncycastle.org) (MIT), [asn-one](https://github.com/hierynomus/asn-one) (Apache-2.0),

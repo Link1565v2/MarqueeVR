@@ -19,9 +19,6 @@ import app.stormlight.playback.DeviceCapabilities
 import app.stormlight.plex.MediaStream
 import app.stormlight.ui.LocalPoster
 import app.stormlight.ui.StormLightTheme
-import com.sun.jna.platform.win32.Crypt32Util
-import com.sun.jna.platform.win32.KnownFolders
-import com.sun.jna.platform.win32.Shell32Util
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -37,15 +34,17 @@ import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.jetbrains.skia.Image as SkiaImage
 
-/** Settings in one file that Windows encrypts for the current user, since it holds the sign-in. */
-class FileStore(folder: File) : Store {
+/** Settings in one file that [vault] keeps from being read by others, since it holds the sign-in. */
+class FileStore(folder: File, private val vault: PcSystem.Vault) : Store {
+  constructor(options: Options) : this(options.data, PcSystem.current.vault(options))
+
   private val file = File(folder.apply { mkdirs() }, "settings.dat")
   private val values = Properties()
 
   init {
     if (file.exists()) {
       try {
-        values.load(ByteArrayInputStream(Crypt32Util.cryptUnprotectData(file.readBytes())))
+        values.load(ByteArrayInputStream(vault.unlock(file.readBytes())))
       } catch (e: RuntimeException) {
         System.err.println("Settings could not be read, so starting fresh: ${e.message}")
         keepUnreadable()
@@ -57,7 +56,7 @@ class FileStore(folder: File) : Store {
     }
   }
 
-  /** Puts a file Windows won't decrypt aside as settings.dat.bad, rather than writing over it. */
+  /** Puts a file that can't be decrypted aside as settings.dat.bad, rather than writing over it. */
   private fun keepUnreadable() {
     try {
       Files.move(file.toPath(), File(file.path + ".bad").toPath(), StandardCopyOption.REPLACE_EXISTING)
@@ -75,7 +74,7 @@ class FileStore(folder: File) : Store {
     // Written beside the file and swapped in whole: a crash part way leaves the old settings, and
     // the tray, reading the same file, never sees half of one.
     val fresh = File(file.path + ".tmp")
-    fresh.writeBytes(Crypt32Util.cryptProtectData(plain))
+    fresh.writeBytes(vault.lock(plain))
     try {
       Files.move(fresh.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     } catch (_: AtomicMoveNotSupportedException) {
@@ -90,7 +89,7 @@ class FileStore(folder: File) : Store {
 }
 
 /**
- * This PC's drives, and the folders Windows keeps for people's videos. For tests, the property "stormlight.files"
+ * This PC's drives, and the folders the system keeps for people's videos. For tests, the property "stormlight.files"
  * names one folder to offer instead of all of them.
  */
 object PcFiles : LocalFiles {
@@ -98,12 +97,7 @@ object PcFiles : LocalFiles {
 
   override fun roots(): List<LocalRoot> {
     System.getProperty("stormlight.files")?.let { return listOf(LocalRoot(File(it).name, it)) }
-    val folders =
-        listOf("Videos" to KnownFolders.FOLDERID_Videos, "Downloads" to KnownFolders.FOLDERID_Downloads, "Desktop" to KnownFolders.FOLDERID_Desktop)
-            .mapNotNull { (name, id) -> runCatching { LocalRoot(name, Shell32Util.getKnownFolderPath(id)) }.getOrNull() }
-    // (only named here, not looked into: a network drive that is away can take half a minute to say so)
-    val drives = File.listRoots().orEmpty().map { LocalRoot("Drive ${it.path.trimEnd('\\')}", it.path) }
-    return folders + drives
+    return PcSystem.current.places()
   }
 }
 

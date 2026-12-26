@@ -22,7 +22,7 @@ import org.lwjgl.glfw.GLFW.glfwGetProcAddress
 class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player, app.stormlight.scene.VideoSource {
   lateinit var model: AppModel
 
-  private val lib = LibMpv.load()
+  private val lib = PcSystem.current.loadMpv()
   private val mpv = checkNotNull(lib.mpv_create()) { "libmpv could not start." }
   private var renderer: Pointer? = null
   private var plan: PlaybackPlan? = null
@@ -72,6 +72,8 @@ class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player, app.stormlight
             "audio-client-name" to "StormLight",
         )
         .forEach { (name, value) -> check(lib.mpv_set_option_string(mpv, name, value), name) }
+    // (mpv's own silent output, which keeps time as a real one does)
+    if (Silence.on) check(lib.mpv_set_option_string(mpv, "ao", "null"), "ao")
     check(lib.mpv_initialize(mpv), "start")
     lib.mpv_request_log_messages(mpv, "warn")
     observe("time-pos", LibMpv.FORMAT_DOUBLE)
@@ -307,11 +309,11 @@ class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player, app.stormlight
   }
 
   /**
-   * Plays through the Windows sound device named [description] (as Windows names it, the same
-   * names Java gives), or Windows' default for null or one mpv doesn't list.
+   * Plays through the sound device named [description] (as the system names it, the same names
+   * [DesktopSound] lists), or the system's default for null or one mpv doesn't list.
    */
   fun setAudioDevice(description: String?) {
-    if (closed) return
+    if (closed || Silence.on) return
     val list = get("audio-device-list")?.let { runCatching { kotlinx.serialization.json.Json.parseToJsonElement(it) }.getOrNull() }
     val device =
         (list as? kotlinx.serialization.json.JsonArray)?.firstNotNullOfOrNull { entry ->
@@ -320,7 +322,7 @@ class MpvPlayer(private val onUi: (() -> Unit) -> Unit) : Player, app.stormlight
           (o["name"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf { description != null && text == description }
         }
     set("audio-device", device ?: "auto")
-    println("Sound: ${description ?: "Windows' default"} -> ${device ?: "auto"}")
+    println("Sound: ${description ?: PcSystem.current.defaultSound} -> ${device ?: "auto"}")
   }
 
   fun get(name: String): String? =

@@ -2,7 +2,7 @@
 
 // Same order as the Surface enum in Mesh.kt. The last number is gloss: how strongly the surface
 // mirrors the screen. Above 1 it is a metal, which tints its reflections.
-const int SURFACES = 38;
+const int SURFACES = 49;
 const vec4 PALETTE[SURFACES] = vec4[SURFACES](
     vec4(0.060, 0.030, 0.034, 0.00), // Carpet
     vec4(0.060, 0.046, 0.050, 0.00), // Wall
@@ -41,7 +41,18 @@ const vec4 PALETTE[SURFACES] = vec4[SURFACES](
     vec4(0.360, 0.028, 0.018, 0.50), // Tomato
     vec4(0.042, 0.042, 0.045, 0.30), // Trim
     vec4(0.070, 0.070, 0.074, 0.00), // Suede
-    vec4(0.006, 0.006, 0.007, 0.95)  // GlossBlack
+    vec4(0.006, 0.006, 0.007, 0.95), // GlossBlack
+    vec4(0.150, 0.088, 0.048, 0.06), // Deck
+    vec4(0.120, 0.050, 0.036, 0.00), // Brick
+    vec4(0.125, 0.122, 0.118, 0.02), // Concrete
+    vec4(0.300, 0.265, 0.210, 0.02), // Linen
+    vec4(0.022, 0.110, 0.115, 0.03), // Teal
+    vec4(0.300, 0.085, 0.030, 0.03), // Rust
+    vec4(0.200, 0.203, 0.215, 0.00), // Flannel
+    vec4(0.250, 0.140, 0.066, 0.14), // Oak
+    vec4(0.330, 0.300, 0.250, 0.00), // Rug
+    vec4(0.400, 0.365, 0.310, 0.00), // Paint
+    vec4(0.170, 0.260, 0.520, 0.00)  // Dusk
 );
 
 #ifndef STORED_FILM
@@ -89,7 +100,19 @@ vec4 weave(int kind) {
   if (kind == 9) return vec4(vec3(38.0), 0.7);
   if (kind == 22) return vec4(vec3(16.0), 0.7);
   if (kind == 21) return vec4(70.0, 20.0, 34.0, 0.75);
+  if (kind == 38) return vec4(30.0, 30.0, 2.6, 0.45);
+  if (kind == 39 || kind == 40) return vec4(vec3(34.0), kind == 39 ? 0.4 : 0.2);
+  if (kind > 40 && kind < 45) return vec4(260.0, 190.0, 260.0, 0.16);
+  if (kind == 45) return vec4(22.0, 48.0, 2.4, 0.22);
+  if (kind == 46) return vec4(vec3(140.0), 0.3);
   return vec4(0.0);
+}
+
+// A dark line this far from its middle, half as wide as wide. Where a pixel covers more than the line
+// it turns fainter instead of thinner, so it stays steady as the head moves.
+float seam(float off, float wide, float away) {
+  float soft = 0.002 + away * 0.0011;
+  return (1.0 - smoothstep(max(wide - soft, 0.0), wide + soft, off)) * wide / (wide + soft);
 }
 
 // Fades out with distance, before it could shimmer.
@@ -109,6 +132,24 @@ vec3 material(int kind, vec4 weave, vec3 albedo, vec3 p, float away) {
     float ring = 1.0 - smoothstep(0.015, 0.035, abs(r - 0.3));
     ring += 1.0 - smoothstep(0.08, 0.11, r);
     albedo = mix(albedo, vec3(0.30, 0.16, 0.05), 0.7 * ring * (1.0 - smoothstep(5.0, 14.0, away)));
+  }
+  if (kind == 38 && away < 16.0) {
+    // Boards, each a slightly different brown.
+    float across = p.x / 0.145;
+    float board = floor(across);
+    float off = (0.5 - abs(across - board - 0.5)) * 0.145;
+    float tone = 0.75 + 0.5 * noise(vec3(board * 7.0, 0.0, 3.5));
+    albedo *= mix(tone * (1.0 - 0.8 * seam(off, 0.006, away)), 0.94, smoothstep(7.0, 16.0, away));
+  }
+  if (kind == 39 && away < 26.0) {
+    // Bricks, every other course moved by half of one.
+    float course = p.y / 0.115;
+    float row = floor(course);
+    float along = (p.x + p.z) / 0.32 + 0.5 * mod(row, 2.0);
+    float brick = floor(along);
+    float off = min((0.5 - abs(course - row - 0.5)) * 0.115, (0.5 - abs(along - brick - 0.5)) * 0.32);
+    float tone = 0.7 + 0.6 * noise(vec3(brick * 5.0, 0.0, row * 11.0));
+    albedo *= mix(tone * (1.0 - 0.6 * seam(off, 0.008, away)), 0.93, smoothstep(9.0, 26.0, away));
   }
   float fade = weave.w * (1.0 - smoothstep(0.25, 0.9, away * max(scale.x, scale.z) * 0.0016));
   if (fade < 0.01) return albedo;

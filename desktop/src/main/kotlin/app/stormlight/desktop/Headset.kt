@@ -2,6 +2,7 @@ package app.stormlight.desktop
 
 import app.stormlight.cinema.PadButton
 import app.stormlight.cinema.PadMap
+import app.stormlight.cinema.Posture
 import app.stormlight.scene.HandInput
 import app.stormlight.scene.*
 
@@ -12,20 +13,17 @@ import kotlin.math.tan
 import org.joml.Matrix4f
 import org.joml.Quaternionf
 import org.joml.Vector3f
-import org.lwjgl.glfw.GLFWNativeWGL.glfwGetWGLContext
-import org.lwjgl.glfw.GLFWNativeWin32.glfwGetWin32Window
 import org.lwjgl.opengl.GL43C.*
 import org.lwjgl.openxr.*
 import org.lwjgl.openxr.KHROpenGLEnable.*
 import org.lwjgl.openxr.XR10.*
 import org.lwjgl.system.MemoryStack
 import org.lwjgl.system.MemoryUtil.NULL
-import org.lwjgl.system.windows.User32.GetDC
 
 class HeadsetException(message: String) : Exception(message)
 
 /** A headset through OpenXR, which works with SteamVR and other PC runtimes. */
-class Headset(window: Long) {
+class Headset(private val window: Long) {
   private val instance: XrInstance
   private val session: XrSession
   private val local: XrSpace
@@ -38,6 +36,10 @@ class Headset(window: Long) {
   private lateinit var stick: XrAction
   private lateinit var aim: XrAction
   private val hands = LongArray(2)
+
+  /** The controllers' own models, where the VR software has them. */
+  private var models: HeadsetModels? = null
+  private var hasModels = false
   private var system = 0L
 
   var name = ""
@@ -98,11 +100,13 @@ class Headset(window: Long) {
         eyes = made
         actions = createActions(stack)
         aims = hands.map { aimSpace(stack, it) }
+        if (hasModels) models = HeadsetModels(session, hands)
       } catch (e: Throwable) {
         // Whatever went wrong, nothing is left behind: the eyes' pictures are this app's to delete,
         // and everything the VR software made goes with the instance.
         made.forEach { runCatching { release(it) } }
         runCatching { xrDestroyInstance(instance) }
+        keep()
         throw e
       }
     }
@@ -111,6 +115,7 @@ class Headset(window: Long) {
   // ---- Setup ----
 
   private fun createInstance(stack: MemoryStack): XrInstance {
+    PcSystem.current.vr.chooseRuntime()
     val count = stack.mallocInt(1)
     val listed =
         try {
@@ -122,9 +127,11 @@ class Headset(window: Long) {
     val extensions = XrExtensionProperties.calloc(count[0])
     extensions.forEach { it.`type$Default`() }
     xrEnumerateInstanceExtensionProperties(null as ByteBuffer?, count, extensions)
-    val supported =
-        extensions.any { it.extensionNameString() == XR_KHR_OPENGL_ENABLE_EXTENSION_NAME }
+    val offered = extensions.map { it.extensionNameString() }
     extensions.free()
+    val supported = XR_KHR_OPENGL_ENABLE_EXTENSION_NAME in offered
+    hasModels = offered.containsAll(HeadsetModels.EXTENSIONS)
+    val used = listOf(XR_KHR_OPENGL_ENABLE_EXTENSION_NAME) + if (hasModels) HeadsetModels.EXTENSIONS else emptyList()
     if (!supported) throw HeadsetException("This VR software doesn't support OpenGL apps.")
 
     val app =
@@ -137,7 +144,7 @@ class Headset(window: Long) {
         XrInstanceCreateInfo.calloc(stack)
             .`type$Default`()
             .applicationInfo(app)
-            .enabledExtensionNames(stack.pointers(stack.UTF8(XR_KHR_OPENGL_ENABLE_EXTENSION_NAME)))
+            .enabledExtensionNames(stack.pointers(*used.map { stack.UTF8(it) }.toTypedArray()))
     val result = stack.mallocPointer(1)
     val created = xrCreateInstance(info, result)
     if (created < 0) throw HeadsetException("The VR software isn't ready (error $created).")
@@ -173,15 +180,12 @@ class Headset(window: Long) {
   private fun createSession(stack: MemoryStack, window: Long): XrSession {
     val needs = XrGraphicsRequirementsOpenGLKHR.calloc(stack).`type$Default`()
     check(xrGetOpenGLGraphicsRequirementsKHR(instance, system, needs), "check OpenGL support")
-    val binding =
-        XrGraphicsBindingOpenGLWin32KHR.calloc(stack)
-            .`type$Default`()
-            .hDC(GetDC(glfwGetWin32Window(window)))
-            .hGLRC(glfwGetWGLContext(window))
+    val binding = PcSystem.current.vr.binding(stack, window)
     val info =
-        XrSessionCreateInfo.calloc(stack).`type$Default`().next(binding.address()).systemId(system)
+        XrSessionCreateInfo.calloc(stack).`type$Default`().next(binding).systemId(system)
     val result = stack.mallocPointer(1)
     check(xrCreateSession(instance, info, result), "start a VR session")
+    keep()
     return XrSession(result[0], instance)
   }
 
@@ -245,6 +249,7 @@ class Headset(window: Long) {
             .mipCount(1)
     val result = stack.mallocPointer(1)
     check(xrCreateSwapchain(session, info, result), "create the display images")
+    keep()
     val chain = XrSwapchain(result[0], session)
     val count = stack.mallocInt(1)
     check(xrEnumerateSwapchainImages(chain, count, null), "read the display images")
@@ -398,6 +403,23 @@ class Headset(window: Long) {
   /** The head, as last tracked, in the runtime's coordinates. */
   private var headPose: Matrix4f? = null
 
+  /** Whether the viewer is somewhere people stand. */
+  var standing = false
+
+  private val posture = Posture()
+
+  /**
+   * Where people stand, the viewer's eyes are at standing height whether they really stand or sit. Should they get
+   * up or sit down there, that is measured again: added to the height they have already, it would make a giant of them.
+   */
+  private fun followPosture() {
+    val anchor = anchor ?: return
+    val head = headPose ?: return
+    if (!standing) return posture.reset()
+    val up = Matrix4f(anchor).mul(head).getTranslation(Vector3f()).y
+    if (posture.changed(up, System.nanoTime() / 1_000_000)) this.anchor = Matrix4f().translation(0f, -up, 0f).mul(anchor)
+  }
+
   /** True when the viewer looks more than 45 degrees away from where the screen is. */
   fun turnedAway(): Boolean {
     val anchor = anchor ?: return false
@@ -415,6 +437,8 @@ class Headset(window: Long) {
         when (event.type()) {
           XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING -> lost = true
           XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING -> recentre()
+          XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED,
+          EXTInteractionRenderModel.XR_TYPE_EVENT_DATA_INTERACTION_RENDER_MODELS_CHANGED_EXT -> models?.changed()
           XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED ->
               changeState(stack, XrEventDataSessionStateChanged.create(event.address()).state())
         }
@@ -457,9 +481,11 @@ class Headset(window: Long) {
       val frame = XrFrameState.calloc(stack).`type$Default`()
       check(xrWaitFrame(session, null, frame), "wait for a frame")
       check(xrBeginFrame(session, null), "begin a frame")
+      keep()
       val time = frame.predictedDisplayTime()
-      if (anchor == null) anchor = measureAnchor(stack, time)
+      if (anchor == null) anchor = measureAnchor(stack, time) else followPosture()
       readInput(stack, time, eye())
+      frameTime = time
       prepare()
 
       val end =
@@ -476,6 +502,7 @@ class Headset(window: Long) {
         end.layerCount(1).layers(stack.pointers(layer.address()))
       }
       check(xrEndFrame(session, end), "show a frame")
+      keep()
     }
   }
 
@@ -507,11 +534,13 @@ class Headset(window: Long) {
       val wait =
           XrSwapchainImageWaitInfo.calloc(stack).`type$Default`().timeout(XR_INFINITE_DURATION)
       check(xrWaitSwapchainImage(target.chain, wait), "get a display image")
+      keep()
       val view = views[i]
       target.target.begin()
       draw(projection(view.fov()), Matrix4f(world).mul(matrix(view.pose())).invert(), i == 0)
       target.target.resolveTo(target.framebuffers[index[0]])
       check(xrReleaseSwapchainImage(target.chain, null), "finish a display image")
+      keep()
       layers[i].`type$Default`().pose(view.pose()).fov(view.fov())
       layers[i].subImage().swapchain(target.chain)
       layers[i].subImage().imageRect().extent().set(target.target.width, target.target.height)
@@ -634,6 +663,23 @@ class Headset(window: Long) {
     }
   }
 
+  private var frameTime = 0L
+
+  /**
+   * Puts the headset's own models of the controllers in [into], where they are now, as seen from [eye]. Once a
+   * frame, after the viewer has moved.
+   */
+  fun placeModels(into: List<ControllerModel>, eye: Vector3f) {
+    val models = models ?: return
+    MemoryStack.stackPush().use { stack ->
+      for ((hand, model) in into.withIndex()) {
+        if (input[hand].ray != null) models.take(hand)?.let(model::use)
+        model.at = models.space(hand)?.let { locate(stack, it, frameTime) }?.let { worldFromLocal(eye).mul(it) }
+        if (model.shown) model.moved = models.moved(hand, frameTime, ::matrix)
+      }
+    }
+  }
+
   private fun request(stack: MemoryStack, action: XrAction, hand: Long): XrActionStateGetInfo =
       XrActionStateGetInfo.calloc(stack).`type$Default`().action(action).subactionPath(hand)
 
@@ -644,13 +690,18 @@ class Headset(window: Long) {
   }
 
   fun close() {
+    models?.close()
     eyes.forEach {
       it.target.delete()
       glDeleteFramebuffers(it.framebuffers)
     }
     xrDestroySession(session)
     xrDestroyInstance(instance)
+    keep()
   }
+
+  /** The window's OpenGL is this thread's again, should the VR software have let go of it. */
+  private fun keep() = PcSystem.current.vr.keep(window)
 
   private fun check(result: Int, what: String) {
     if (result < 0) throw HeadsetException("The VR software failed to $what (error $result).")

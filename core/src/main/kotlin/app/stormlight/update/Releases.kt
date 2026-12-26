@@ -15,7 +15,11 @@ enum class UpdateKind(private val before: String, private val after: String) {
   Pc("StormLight-Setup-", ".exe"),
   Quest("StormLight-Quest-", ".apk"),
   OpenXr("StormLight-OpenXR-", ".apk"),
-  Phone("StormLight-Phone-", ".apk");
+  Phone("StormLight-Phone-", ".apk"),
+  /** Linux: a package for Debian's family, one for Arch's, and a folder for the rest. */
+  LinuxDeb("StormLight-Linux-", ".deb"),
+  LinuxArch("StormLight-Linux-", ".pkg.tar.zst"),
+  LinuxFolder("StormLight-Linux-", ".tar.gz");
 
   fun fileName(version: AppVersion) = "$before$version$after"
 }

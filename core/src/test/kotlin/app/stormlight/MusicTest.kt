@@ -219,10 +219,17 @@ class MusicTest {
     assertNotNull(music.state.value.now?.error)
     assertEquals(2, player.loads.size)
 
-    // Leaving StormAmp's part of the menu stops it.
+    // Leaving StormAmp's part of the menu leaves it playing; Stop ends it.
     music.leave()
-    assertNull(music.state.value.now)
+    assertNotNull(music.state.value.now)
     assertFalse(music.back())
+    model.showMenu(true)
+    assertFalse(music.barMode)
+    music.hideMenu()
+    assertTrue(music.barMode)
+    music.stop()
+    assertNull(music.state.value.now)
+    assertFalse(music.mediaOn)
   }
 
   @Test

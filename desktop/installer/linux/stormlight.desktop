@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=@NAME@
+GenericName=Cinema for Plex
+Comment=Watch your Plex films in a cinema, with a VR headset or on the monitor
+Exec=@EXEC@
+Icon=@ID@
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=plex;vr;cinema;movies;films;
+StartupWMClass=@ID@
+Actions=window;quit;
+
+[Desktop Action window]
+Name=Open on the monitor
+Exec=@EXEC@ --window
+
+[Desktop Action quit]
+Name=Quit
+Exec=@EXEC@ --quit

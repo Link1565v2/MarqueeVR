@@ -6,7 +6,6 @@ import com.sun.jna.Memory
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.ptr.PointerByReference
-import java.io.File
 
 /** The parts of libmpv's C interface this app uses. */
 @Suppress("FunctionName")
@@ -72,16 +71,9 @@ interface LibMpv : Library {
     const val RENDER_BLOCK_FOR_TARGET_TIME = 12
     const val UPDATE_FRAME = 1L
 
-    fun load(): LibMpv {
-      val folder = File(System.getProperty("stormlight.native") ?: "native")
-      val file = File(folder, "libmpv-2.dll")
-      check(file.exists()) { "libmpv-2.dll is missing from ${folder.absolutePath}. See the README." }
-      return Native.load(
-          file.absolutePath,
-          LibMpv::class.java,
-          mapOf(Library.OPTION_STRING_ENCODING to "UTF-8"),
-      )
-    }
+    /** From a file, or by the name the system knows it by. */
+    fun load(library: String): LibMpv =
+        Native.load(library, LibMpv::class.java, mapOf(Library.OPTION_STRING_ENCODING to "UTF-8"))
 
     /** A C array of mpv_render_param, ending with an empty entry. */
     fun renderParams(vararg params: Pair<Int, Pointer>): Memory =

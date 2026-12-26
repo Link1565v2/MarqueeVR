@@ -10,12 +10,14 @@ data class SoundState(
     val speaker: String? = null,
     /** The microphone picked, or null for automatic. */
     val microphone: String? = null,
-    /** The speaker in use now, or null for Windows' default. */
+    /** The speaker in use now, or null for [systemDefault]. */
     val speakerNow: String? = null,
-    /** The microphone in use now, or null for Windows' default. */
+    /** The microphone in use now, or null for [systemDefault]. */
     val microphoneNow: String? = null,
     /** Whether a headset is in use, so that automatic means its own speaker and microphone. */
     val headset: Boolean = false,
+    /** What the system uses when nothing is picked, in a word or two. */
+    val systemDefault: String = "Windows' default",
 )
 
 interface SoundDevices {

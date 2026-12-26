@@ -240,6 +240,17 @@ class AppModel(
   private val _playing = MutableStateFlow<PlayingState?>(null)
   val playing: StateFlow<PlayingState?> = _playing.asStateFlow()
 
+  private val _menuOver = MutableStateFlow(false)
+  /**
+   * The menu was asked for while a film or a song is on (Menu on the player bar): it shows in the bar's place,
+   * with the film or song carrying on behind it, until it is put away again or something else is played.
+   */
+  val menuOver: StateFlow<Boolean> = _menuOver.asStateFlow()
+
+  fun showMenu(over: Boolean) {
+    _menuOver.value = over
+  }
+
   /** Photos on the screen, from Plex or the viewer's own. */
   val photos = PhotoShow(scope, this, store)
 
@@ -745,6 +756,7 @@ class AppModel(
   }
 
   fun play(item: MediaItem, fromStart: Boolean = false) {
+    _menuOver.value = false
     val startMs = if (fromStart) 0 else item.viewOffset
     if (shared?.play(item, startMs) == true) return
     startPlayback(item, startMs, _options.value)
@@ -913,6 +925,7 @@ class AppModel(
     endSession(continuing = false)
     unrecorded = null
     _playing.value = null
+    _menuOver.value = false
   }
 
   /** For a photo: starts or stops the slideshow. */

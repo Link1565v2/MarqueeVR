@@ -175,14 +175,26 @@ class ImmersiveActivity : AppSystemActivity() {
     scope.launch { player.cues.collect { stage.setHasCues(it.isNotEmpty()) } }
     val music = music
     scope.launch {
-      // A song is on the big screen while one is loaded and no film plays; the menu stays up beside it.
+      // A song is on the big screen while one is loaded and no film plays, with the player bar as a film has.
       combine(music.state.map { it.now != null }, model.playing.map { it != null }) { song, film -> song && !film }
           .distinctUntilChanged()
-          .collect { stage.showMusic(it) }
+          .collect {
+            stage.showMusic(it)
+            if (it && music.barMode) showControls()
+          }
     }
     scope.launch {
-      // Hide menu, in StormAmp's part of it: away while the song plays, to leave the big screen clear.
-      music.state.map { it.menuHidden }.distinctUntilChanged().collect { stage.hideMenu(it) }
+      // Menu, on the player bar: the menu over the film or the song, until it is put away for the bar again.
+      model.menuOver.collect { over ->
+        stage.showMenuOver(over)
+        if (!over && music.mediaOn) showControls()
+      }
+    }
+    scope.launch {
+      // The lights go down for a song as for a film.
+      music.state.map { it.now?.let { now -> now.playing && now.error == null } == true }
+          .distinctUntilChanged()
+          .collect { stage.songPlaying = it }
     }
     snacks.onThrow = together::threw
     scope.launch {
@@ -278,6 +290,10 @@ class ImmersiveActivity : AppSystemActivity() {
     if (stage.controlsVisible && idle && !invited && playing?.playing == true && playing.error == null) {
       showControls(false)
     }
+    // A song's bar too, unless its visualiser menu is open above it.
+    if (stage.controlsVisible && idle && !invited && playing == null && stage.songPlaying && !music.state.value.vizMenuOpen) {
+      showControls(false)
+    }
   }
 
   // ---- Tomatoes and popcorn ----
@@ -362,12 +378,11 @@ class ImmersiveActivity : AppSystemActivity() {
     // B or Y puts the jump line away first, if it shows; the next press goes on to the rest.
     // (Not for bare hands, whose B or Y is a middle-finger pinch: see onMiddle.)
     if (!bare && pressed and BACK != 0 && hideAim()) return
-    if (model.playing.value == null) {
+    if (!music.barMode) {
       if (!bare && pressed and BACK != 0) {
-        // A menu put away for a song comes back first. Then back a page inside StormAmp's part of the menu,
-        // if that is where the viewer is.
-        if (!music.showMenu() && !files.back() && !music.back()) model.back()
-      } else if (!bare && pressed and SHOW != 0) music.showMenu()
+        // Back a page inside Files or StormAmp's part of the menu, if that is where the viewer is.
+        if (!files.back() && !music.back()) model.back()
+      }
       return
     }
     if (held != 0) lastActivity = SystemClock.uptimeMillis()
@@ -513,7 +528,7 @@ class ImmersiveActivity : AppSystemActivity() {
   private fun onMiddle(held: Boolean) {
     val now = SystemClock.uptimeMillis()
     if (now - lastGripAt < 300) return
-    val playing = model.playing.value != null
+    val playing = music.barMode
     if (held) {
       val lock = !model.handsLocked.value
       model.setHandsLocked(lock)
@@ -530,7 +545,7 @@ class ImmersiveActivity : AppSystemActivity() {
       handBeamUntil = now + HAND_BEAM_MS
       when {
         playing -> toggleBarByHand()
-        else -> if (!music.showMenu() && !files.back() && !music.back()) model.back()
+        else -> if (!files.back() && !music.back()) model.back()
       }
     }
   }
@@ -599,15 +614,7 @@ class ImmersiveActivity : AppSystemActivity() {
     }
     val across = (if (swiped and right != 0) 1 else 0) - (if (swiped and left != 0) 1 else 0)
     if (across != 0) stage.nudge(across * CinemaLayout.NUDGE)
-    if (swiped and tap != 0 && model.playing.value != null) toggleBarByHand()
-    // With a song on, the same tap puts the menu away and brings it back.
-    else if (swiped and tap != 0 && music.onScreen) {
-      val now = SystemClock.uptimeMillis()
-      if (now - barToggledAt >= 400) {
-        barToggledAt = now
-        music.toggleMenu()
-      }
-    }
+    if (swiped and tap != 0 && music.barMode) toggleBarByHand()
   }
 
   private fun growth(buttons: Int, seconds: Float): Float {
@@ -849,7 +856,7 @@ class ImmersiveActivity : AppSystemActivity() {
                     }
                   }
                 }
-            Box(activity) { ControlsPanel(model, together = together, onFilled = { stage?.barFilled = it }) { showControls(false) } }
+            Box(activity) { ControlsPanel(model, together = together, onFilled = { stage?.barFilled = it }, music = music) { showControls(false) } }
           },
           panel(R.id.subtitle_panel, 3.2f, 1.8f, 400f) { Subtitles() },
       )

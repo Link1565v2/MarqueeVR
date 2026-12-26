@@ -7,6 +7,7 @@ import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import app.stormlight.cinema.Stereo
+import app.stormlight.cinema.Venue
 import app.stormlight.scene.Ray
 import app.stormlight.scene.Stage
 import app.stormlight.scene.gl.GL
@@ -156,6 +157,7 @@ class XrActivity : ComponentActivity() {
           stage.update(app.model.playing.value, app.model.cinema.value, seconds)
           // Forward stays as it is through jumps to other seats in the same place.
           val place = app.model.cinema.value.environment
+          vr.standing = Venue.of(place)?.standing == true
           if (vr.facingFor != place) {
             vr.facing = stage.facing
             vr.facingFor = place
@@ -163,7 +165,7 @@ class XrActivity : ComponentActivity() {
           app.updateBoards(stage)
           rays = app.controllers(vr, seconds)
           stage.controllers = vr.input.map { hand -> hand.ray.takeIf { !hand.bare } }
-          for (hand in 0..1) vr.newModel(hand)?.let { (file, pictures) -> stage.controllerModels[hand].use(file, pictures) }
+          for (hand in 0..1) vr.newModel(hand)?.let(stage.controllerModels[hand]::use)
           app.updateSnacks(stage, app.hands(vr), seconds)
           app.updatePeople(vr.viewerHead, app.hands(vr))
           stage.marked = app.marked
@@ -177,7 +179,10 @@ class XrActivity : ComponentActivity() {
           // as in the Meta version: not from the fingertip.
           if (eyes[0].left) {
             stage.hands = vr.handShapes(stage.eye)
-            for (hand in 0..1) stage.controllerModels[hand].at = vr.heldAt(hand, stage.eye)
+            for (hand in 0..1) {
+              stage.controllerModels[hand].at = vr.heldAt(hand, stage.eye)
+              stage.controllerModels[hand].moved = vr.movedParts(hand, stage.controllerModels[hand].file)
+            }
           }
           stage.draw(eyes, app.boards, rays)
         },

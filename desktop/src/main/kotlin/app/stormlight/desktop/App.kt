@@ -51,6 +51,11 @@ import app.stormlight.update.UpdateSource
 import app.stormlight.update.Updates
 import app.stormlight.ui.MusicScreen
 import java.util.concurrent.Executors
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.ViewInAr
+import app.stormlight.ui.PcSettings
+import app.stormlight.ui.PcSwitch
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -79,7 +84,7 @@ class App(options: Options, quit: () -> Unit) {
   private val scope = CoroutineScope(SupervisorJob() + dispatcher)
 
   val player = MpvPlayer(::onUi)
-  private val environments = MutableStateFlow(Environment.entries - Environment.Room)
+  private val environments = MutableStateFlow(Environment.menu - Environment.Room)
   private val posters = Posters { model }
 
   lateinit var model: AppModel
@@ -107,15 +112,31 @@ class App(options: Options, quit: () -> Unit) {
   private lateinit var updates: Updates
     private set
 
+  /** On Linux, where the tray's icon may have no place to show, its two switches are in Settings as well. */
+  private val pcSettings =
+      if (PcSystem.current !== LinuxSystem) PcSettings()
+      else {
+        val headset = HeadsetSwitch(options.data)
+        val startup = PcSystem.current.startup
+        PcSettings(
+            listOf(
+                PcSwitch("Use a VR headset", { if (it) "On: looks for one each time StormLight opens" else "Off: opens on the monitor, from the next time" },
+                    Icons.Default.ViewInAr, { headset.on }, { headset.on = it }),
+                PcSwitch(PcSystem.current.startupLabel, { if (it) "On: waits in the background and passes friends on to your rooms" else "Off: StormLight runs only when you open it" },
+                    Icons.Default.PowerSettingsNew, { startup.on }, startup::set),
+            ),
+            steamTitle = "Add to Steam")
+      }
+
   /** StormAmp's own visualisers on the big screen: a page of its own, only looked at (Chromium, started when first wanted). */
-  private val web = WebPanel(1920, 1200, 1.5, options.data)
+  private val web = WebPanel(1920, 1200, 1.5, options.cache)
 
   /** [Music.typing] as the UI thread last saw it, for the window's thread to read. */
   @Volatile private var musicSearch = false
 
   /** True while StormAmp's search is open in the menu: what the keyboard types goes to [Music.type]. */
   val musicTyping
-    get() = musicSearch && model.playing.value == null
+    get() = musicSearch && !barMode
 
   /** True while a headset shows the cinema: just the film on the monitor isn't offered then. */
   val headsetOn = MutableStateFlow(false)
@@ -132,9 +153,9 @@ class App(options: Options, quit: () -> Unit) {
         else model.setPlainFilm(it == app.stormlight.ui.ViewMode.FilmFull)
       }
 
-  /** True while the menu is put away for a song (Hide menu in StormAmp's part of it). */
-  val menuHidden
-    get() = songShown && music.state.value.menuHidden
+  /** True while the player bar has the say: a film or a song is on, and the menu isn't asked for over it. */
+  val barMode
+    get() = music.barMode
 
   /** True while a song is what the big screen shows. */
   val songShown
@@ -262,7 +283,7 @@ class App(options: Options, quit: () -> Unit) {
         runBlocking(dispatcher) {
           val api = options.account?.toHttpUrl()
           // One copy of the settings: two would each write back their own and lose the other's.
-          val store = FileStore(options.data)
+          val store = FileStore(options)
           settings = store
           bars = PanelBars(PanelMove(store::get) { key, value -> onUi { store.set(key, value) } })
           for (slide in slides) {
@@ -277,7 +298,7 @@ class App(options: Options, quit: () -> Unit) {
                   scope = scope,
                   store = store,
                   device = DesktopCapabilities,
-                  platform = "Windows",
+                  platform = PcSystem.current.name,
                   deviceName = "PC VR",
                   version = VERSION,
                   player = player,
@@ -304,7 +325,7 @@ class App(options: Options, quit: () -> Unit) {
           model.onClearHistory { posters.forget() }
           updates =
               Updates(
-                  scope, store, VERSION, UpdateKind.Pc, PcUpdate(options.data, quit),
+                  scope, store, VERSION, PcSystem.current.updateKind, PcSystem.current.updater(options, quit),
                   options.updates?.let(UpdateSource::local) ?: UpdateSource.GitHub,
                   busy = { model.playing.value != null || together.active || music.state.value.now?.playing == true },
               )
@@ -380,7 +401,7 @@ class App(options: Options, quit: () -> Unit) {
 
   /** Passthrough is only offered when the headset can do it. */
   fun setPassthrough(available: Boolean) {
-    val offered = if (available) Environment.entries else Environment.entries - Environment.Room
+    val offered = if (available) Environment.menu else Environment.menu - Environment.Room
     environments.value = offered
     onUi {
       val cinema = model.cinema.value
@@ -417,7 +438,7 @@ class App(options: Options, quit: () -> Unit) {
         val state by model.browse.collectAsState()
         val places by environments.collectAsState()
         val headset by headsetOn.collectAsState()
-        BrowsePanel(model, places, together, sound, keyboard = true, stormAmp = stormAmp, music = music, files = files, steam = SteamAgain.action, plain = true, view = view.takeUnless { headset }, updates = updates)
+        BrowsePanel(model, places, together, sound, keyboard = true, stormAmp = stormAmp, music = music, files = files, steam = SteamAgain.action, pc = pcSettings, plain = true, view = view.takeUnless { headset }, updates = updates)
       }
 
   @Composable
@@ -425,7 +446,7 @@ class App(options: Options, quit: () -> Unit) {
       DesktopUi(posters) {
         val places by environments.collectAsState()
         val headset by headsetOn.collectAsState()
-        ControlsPanel(model, places, onSheet = { sheetOpen = it }, together = together, onFilled = { barFilled = it }, plain = !headset, view = view.takeUnless { headset }) {
+        ControlsPanel(model, places, onSheet = { sheetOpen = it }, together = together, onFilled = { barFilled = it }, plain = !headset, view = view.takeUnless { headset }, music = music) {
           showControls(false)
         }
       }
@@ -467,7 +488,8 @@ class App(options: Options, quit: () -> Unit) {
    */
   @Volatile private var barFilled = 1f
   private var lastActivity = 0L
-  private var wasPlaying = false
+  /** What the player bar was last up for: nothing (0), a film (1) or a song (2). */
+  private var wasPlaying = 0
   private var wasFailed = false
   private var shownInvite: app.stormlight.party.OpenRoom? = null
 
@@ -475,8 +497,12 @@ class App(options: Options, quit: () -> Unit) {
   fun updateBoards(stage: Stage) {
     placement = stage.placement
     val playing = model.playing.value
-    if (playing == null) controlsVisible = false else if (!wasPlaying) showControls(true)
-    wasPlaying = playing != null
+    val tune = music.state.value.now.takeIf { playing == null }
+    // The bar comes up for a film or a song as it starts, and again when the menu over it is put away.
+    val barFor = if (!barMode) 0 else if (playing != null) 1 else 2
+    if (barFor == 0) controlsVisible = false else if (barFor != wasPlaying) showControls(true)
+    wasPlaying = barFor
+    stage.songPlaying = tune?.playing == true && tune.error == null
     // An invitation during a film brings up the player bar, where it shows, and keeps it up.
     val invite = together.state.value.invite
     if (invite != null && playing != null && invite !== shownInvite) showControls(true)
@@ -486,13 +512,14 @@ class App(options: Options, quit: () -> Unit) {
     wasFailed = playing?.error != null
     val idle = model.barHide.value.due((System.nanoTime() - lastActivity) / 1_000_000)
     if (idle && invite == null && playing?.playing == true && playing.error == null) controlsVisible = false
+    if (idle && stage.songPlaying && !sheetOpen) controlsVisible = false
 
     val eye = stage.eye
     val (browse, controls, subtitles) = boards
-    // The menu stays while a song plays: it is where the song is chosen and stopped.
-    val justSong = plainSong && songShown
+    // The menu gives way to the player bar while a film or a song is on, unless it is asked for over them.
+    val justSong = plainSong && songShown && barFor != 0
     browse.board =
-        if (playing == null && !justSong && !menuHidden) {
+        if (barFor == 0) {
           val cinema = model.cinema.value
           val place = CinemaLayout.panels(cinema)
           val at = CinemaLayout.turn(cinema, place.menu)
@@ -743,8 +770,7 @@ class App(options: Options, quit: () -> Unit) {
 
   /** Shows or hides the player bar, as a middle click does with the mouse. */
   fun togglePlayerBar() {
-    if (model.playing.value != null) showControls(!controlsVisible)
-    else if (songShown) onUi { music.toggleMenu() }
+    if (barMode) showControls(!controlsVisible)
   }
 
   /** Puts the player bar away, as a right click does with the mouse. */
@@ -770,7 +796,7 @@ class App(options: Options, quit: () -> Unit) {
   fun back() {
     // The jump line goes first, if it shows; the next press goes on to the rest.
     if (hideAim()) return
-    if (model.playing.value != null) {
+    if (barMode) {
       if (controlsVisible) showControls(false)
     } else {
       // A page back inside Files or StormAmp's part of the menu, or else in the menu itself.
@@ -785,8 +811,7 @@ class App(options: Options, quit: () -> Unit) {
       plainSong = false
       return
     }
-    if (menuHidden) return onUi { music.showMenu() }
-    if (model.playing.value != null) showControls(!controlsVisible) else back()
+    if (barMode) showControls(!controlsVisible) else back()
   }
 
   fun togglePlaying() {
@@ -799,7 +824,7 @@ class App(options: Options, quit: () -> Unit) {
   }
 
   private fun wake() {
-    if (model.playing.value != null && !controlsVisible) showControls(true)
+    if (barMode && !controlsVisible) showControls(true)
   }
 
   /** The chair the pointer is on, while the pointer shows. */

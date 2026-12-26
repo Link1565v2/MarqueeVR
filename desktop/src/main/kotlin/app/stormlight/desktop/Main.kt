@@ -1,6 +1,7 @@
 package app.stormlight.desktop
 
 import app.stormlight.TestBuild
+import app.stormlight.cinema.Venue
 import app.stormlight.scene.*
 
 import app.stormlight.cinema.V3
@@ -58,13 +59,31 @@ class Options(args: Array<String>) {
   val updates by lazy {
     (values["--updates"] ?: System.getenv("STORMLIGHT_UPDATES"))?.takeIf(::isThisPc)
   }
-  val data = File(values["--data"] ?: "${System.getenv("APPDATA")}/${TestBuild.appName}")
+  val data = values["--data"]?.let(::File) ?: PcSystem.current.settingsFolder
+
+  /** What can be fetched or made again (the web pages' own files, updates), where that has a place of its own. */
+  val cache = values["--cache"]?.let(::File) ?: data
+
+  /** Messages, and what belongs to this computer rather than the user's choices, likewise. */
+  val state = values["--state"]?.let(::File) ?: data
 
   /** Steps for an automatic test. See [Script]. */
   val script = values["--script"]?.let(::File)
 
+  /**
+   * Nothing is heard: always so in a test (a script, or a stand-in for Plex), which would otherwise
+   * play over whatever the PC's owner is doing. "--sound on" lets a test be heard, "off" mutes any run.
+   */
+  val silent = values["--sound"] == "off" || values["--sound"] != "on" && (script != null || values["--account"] != null)
+
   /** Started from the tray, which passes rooms on itself. */
   val tray = values["--tray"] == "true"
+
+  /** Asked to open on the monitor this once, whatever the tray's headset switch says. */
+  val window = values["--window"] == "true"
+
+  /** Asked to close whatever runs in the background. */
+  val quit = values["--quit"] == "true"
 
   /** Open the cinema as soon as the tray starts (not when Windows starts it). */
   val open = values["--open"] != "false"
@@ -96,8 +115,11 @@ class Options(args: Array<String>) {
 
 fun main(args: Array<String>) {
   try {
-    Options(args).useLog()
-    MainWindow(Options(args)).run()
+    val options = Options(args)
+    options.useLog()
+    Silence.on = options.silent
+    PcSystem.current.prepare(options)
+    MainWindow(options).run()
   } catch (e: Throwable) {
     e.printStackTrace()
     JOptionPane.showMessageDialog(
@@ -207,10 +229,15 @@ class MainWindow(private val options: Options) {
 
   init {
     GLFWErrorCallback.createPrint(System.err).set()
+    PcSystem.current.prepareWindow()
     check(glfwInit()) { "The window system could not start." }
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4)
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5)
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE)
+    // (Linux desktops go by it to match the window with its menu entry; nothing elsewhere)
+    val id = if (TestBuild.on) "stormlight-test" else "stormlight" // (GLFW uses these only when both are set)
+    glfwWindowHintString(GLFW_X11_CLASS_NAME, id)
+    glfwWindowHintString(GLFW_X11_INSTANCE_NAME, id)
     window = glfwCreateWindow(1280, 720, TITLE, 0, 0)
     check(window != 0L) { "This PC's graphics driver doesn't support OpenGL 4.5." }
     Brand.setWindowIcon(window)
@@ -228,8 +255,6 @@ class MainWindow(private val options: Options) {
     glfwSetScrollCallback(window) { _, _, y -> scroll -= y.toFloat() * 3 }
     // A right click puts the player bar away; dragging with the right button looks around instead.
     glfwSetMouseButtonCallback(window) { _, button, action, _ ->
-      // A click anywhere brings back a menu that was put away for a song.
-      if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS && app.menuHidden) app.onUi { app.music.showMenu() }
       if (button == GLFW_MOUSE_BUTTON_RIGHT) {
         if (action == GLFW_PRESS) rightDragged = 0.0
         else if (action == GLFW_RELEASE && rightDragged < 6.0) app.hideControls()
@@ -355,6 +380,7 @@ class MainWindow(private val options: Options) {
     // Not straight back in: SteamVR may still be closing.
     nextAutoConnect = System.nanoTime() + AUTO_CONNECT_GAP_NS
     stage.controllers = emptyList()
+    stage.controllerModels.forEach { it.at = null }
     app.setPassthrough(false)
     glfwSwapInterval(1)
     glfwSetWindowTitle(window, "$TITLE - $reason F5 tries again, F1 shows the mouse and keyboard controls.")
@@ -383,6 +409,7 @@ class MainWindow(private val options: Options) {
           stage.update(app.model.playing.value, app.model.cinema.value, seconds)
           // Forward stays as it is through jumps to other seats in the same place.
           val place = app.model.cinema.value.environment
+          vr.standing = Venue.of(place)?.standing == true
           if (vr.facingFor != place) {
             vr.facing = stage.facing
             vr.facingFor = place
@@ -390,6 +417,7 @@ class MainWindow(private val options: Options) {
           app.updateBoards(stage)
           rays = app.controllers(vr, seconds)
           stage.controllers = vr.input.map { it.ray }
+          vr.placeModels(stage.controllerModels, stage.eye)
           app.updateSnacks(stage, app.hands(vr), seconds)
           app.updatePeople(vr.viewerHead, app.hands(vr))
           stage.marked = app.marked
@@ -429,7 +457,8 @@ class MainWindow(private val options: Options) {
     // Just a song's visualiser, the same way: its page where the screen is, and nothing else.
     if (app.plainSong && (!app.songShown || headset != null)) app.plainSong = false
     val plainSong = app.plainSong
-    val plainOn = PlainView.shows(app.model.plainFilm.value, playing) || plainSong
+    // (The menu, asked for over the film or the song, is in the cinema: just the film waits until it is put away.)
+    val plainOn = (PlainView.shows(app.model.plainFilm.value, playing) || plainSong) && app.barMode
     followPlainSwitch(plainOn)
     // In a window it is a window, even with just the film switched on for the next film.
     app.viewMode.value =
@@ -610,13 +639,13 @@ class MainWindow(private val options: Options) {
   // ---- Keyboard ----
 
   private fun searching() =
-      app.model.playing.value == null && app.model.browse.value.route is Route.Search
+      !app.barMode && app.model.browse.value.route is Route.Search
 
   /** StormAmp's search is open in the menu: the keyboard types there. */
   private fun inMusic() = app.musicTyping
 
   /** A server is being added in Files: the keyboard types in its form. */
-  private fun inFiles() = app.model.playing.value == null && app.files.typing
+  private fun inFiles() = !app.barMode && app.files.typing
 
   fun typed(text: String) {
     if (inFiles()) app.onUi { app.files.type(text) }
@@ -626,7 +655,7 @@ class MainWindow(private val options: Options) {
   }
 
   private fun joining() =
-      app.model.playing.value == null && app.model.browse.value.route is Route.Together &&
+      !app.barMode && app.model.browse.value.route is Route.Together &&
           app.together.state.value.mode == RoomMode.Off
 
   private fun typing() = searching() || joining() || inMusic() || inFiles()
@@ -669,7 +698,7 @@ class MainWindow(private val options: Options) {
           if (inFiles()) app.onUi { app.files.erase() }
           else if (inMusic()) app.onUi { app.music.erase() }
           else if (searching()) app.onUi { erase(app.model) } else if (joining()) app.onUi { app.together.erase() }
-      GLFW_KEY_SPACE -> app.togglePlaying()
+      GLFW_KEY_SPACE -> if (!typing()) app.togglePlaying()
       // The arrows look around, so skipping is on J and L, as on many video players.
       GLFW_KEY_J -> if (!typing()) app.seek(-10_000)
       GLFW_KEY_L -> if (!typing()) app.seek(30_000)
@@ -711,7 +740,7 @@ class MainWindow(private val options: Options) {
   fun status(): String {
     val playing = app.model.playing.value
     val state = playing?.copy(plan = null, item = MediaItem(), next = null)
-    val mpv = listOf("hwdec-current", "aid", "sid", "audio-codec-name", "frame-drop-count", "af", "audio-out-params")
+    val mpv = listOf("hwdec-current", "aid", "sid", "audio-codec-name", "current-ao", "frame-drop-count", "af", "audio-out-params")
     return "${playing?.item?.title} ${playing?.plan?.conversion} $state " +
         mpv.joinToString { "$it=${app.player.get(it)}" }
   }
@@ -756,12 +785,7 @@ private object SteamVr {
     kotlin.concurrent.thread(name = "SteamVR watch", isDaemon = true) {
       while (true) {
         running =
-            runCatching {
-                  ProcessHandle.allProcesses().anyMatch {
-                    it.info().command().orElse("").endsWith("\\vrserver.exe", ignoreCase = true)
-                  }
-                }
-                .getOrDefault(false)
+            runCatching { PcSystem.current.isRunning("vrserver") }.getOrDefault(false)
         Thread.sleep(3000)
       }
     }

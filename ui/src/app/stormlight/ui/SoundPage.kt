@@ -58,8 +58,8 @@ private fun Devices(
       if (picked != null && picked !in devices) Pill("$picked (not plugged in)", selected = true) {}
     }
     val automatic =
-        if (state.headset) "Automatic uses the headset's own while it's in use, otherwise Windows' default."
-        else "Automatic uses Windows' default, or the headset's own while one is in use."
-    Label("Now: ${now ?: "Windows' default"}. $automatic", size = 15, color = Palette.Muted, lines = 3)
+        if (state.headset) "Automatic uses the headset's own while it's in use, otherwise ${state.systemDefault}."
+        else "Automatic uses ${state.systemDefault}, or the headset's own while one is in use."
+    Label("Now: ${now ?: state.systemDefault}. $automatic", size = 15, color = Palette.Muted, lines = 3)
   }
 }

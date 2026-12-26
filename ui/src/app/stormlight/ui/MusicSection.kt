@@ -105,8 +105,8 @@ internal fun MusicSection(music: Music, onFull: (() -> Unit)? = null, onConnecti
       Tab("Books", state.page == MusicPage.Books) { music.tab(MusicPage.Books) }
       Tab("Search", state.page == MusicPage.Search) { music.tab(MusicPage.Search) }
       Spacer(Modifier.weight(1f))
-      // Out of the big screen's way while a song plays; Back (Esc, B or Y, a middle-finger tap) brings it back.
-      if (state.now != null) Pill("Hide menu") { music.hideMenu() }
+      // Out of the big screen's way while a song plays: the small player bar has Menu, to come back here.
+      if (state.now != null) Pill("Small player") { music.hideMenu() }
       Pill("Connection", onClick = onConnection)
     }
     Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -156,7 +156,7 @@ private fun Tab(text: String, selected: Boolean, onClick: () -> Unit) = Pill(tex
 
 /** A picture of StormAmp's, on the colour of a card until it comes. */
 @Composable
-private fun Art(url: String?, modifier: Modifier, round: Boolean = false) {
+internal fun Art(url: String?, modifier: Modifier, round: Boolean = false) {
   Box(modifier.clip(if (round) CircleShape else CardShape).background(Palette.Raised2)) {
     if (url != null) LocalPoster.current(url, Modifier.fillMaxSize())
   }
@@ -515,13 +515,13 @@ private fun NowBar(now: NowPlaying, state: MusicState, music: Music, api: StormA
 /**
  * StormAmp's visualiser menu, over its part of the menu: the rows are the ones StormAmp's own page gives, a page of
  * them at a time, and it does what is picked. Above its first page, this app's own two: the visualiser filling a
- * PC's window ([onFull], where there is one), and the cover alone.
+ * PC's window ([onFull], where there is one), and the cover alone. The small player bar opens it above itself.
  */
 @Composable
-private fun VizMenuPage(state: MusicState, music: Music, onFull: (() -> Unit)?) {
+internal fun VizMenuPage(state: MusicState, music: Music, onFull: (() -> Unit)?, modifier: Modifier = Modifier.fillMaxSize()) {
   val menu = state.vizMenu
   val first = menu?.first != false
-  Column(Modifier.fillMaxSize().background(Palette.Background).clickable(remember { MutableInteractionSource() }, indication = null) {}) {
+  Column(modifier.background(Palette.Background).clickable(remember { MutableInteractionSource() }, indication = null) {}) {
     Row(
         Modifier.fillMaxWidth().padding(24.dp, 10.dp, 24.dp, 8.dp),
         verticalAlignment = Alignment.CenterVertically,

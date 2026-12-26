@@ -293,6 +293,7 @@ class PhoneActivity : ComponentActivity() {
                 onFilled = { filled = it },
                 together = together,
                 cinema = false,
+                menuButton = false,
             ) {
               bar = false
             }

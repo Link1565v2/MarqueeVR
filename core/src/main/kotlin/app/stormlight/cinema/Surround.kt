@@ -5,8 +5,11 @@ import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.sin
 
-/** A modelled place and its house lights. */
-class Scene(val mesh: Mesh3, val lamps: List<Lamp>, val ambient: V3)
+/**
+ * A modelled place and its house lights. [unseen]: surfaces that are never drawn but stop what is
+ * thrown, such as window glass.
+ */
+class Scene(val mesh: Mesh3, val lamps: List<Lamp>, val ambient: V3, val unseen: Mesh3? = null)
 
 /** A point [x] along the screen from its middle, at height [y], and [forward] of its surface. */
 fun ScreenPlacement.wrap(x: Float, y: Float, forward: Float): V3 {
@@ -28,10 +31,16 @@ fun surround(
 ): Mesh3 =
     MeshBuilder()
         .apply {
+          if (environment == Environment.LivingRoom) {
+            television(place, film)
+            return@apply
+          }
           val border =
               when (environment) {
                 Environment.DriveIn -> 0.35f
+                Environment.Rooftop -> 0.14f
                 Environment.Lounge -> 0.06f
+                Environment.Club -> 0.1f
                 Environment.Starlight -> 0.012f * place.width + 0.02f
                 else -> 0.2f
               }
@@ -43,6 +52,7 @@ fun surround(
             Environment.Palace -> drapes(place, opening = 7.6f, bottom = 0.4f, top = 9.4f)
             Environment.Starlight -> posts(place, border)
             Environment.DriveIn -> billboard(place)
+            Environment.Rooftop -> stilts(place, border)
             else -> {}
           }
         }
@@ -119,6 +129,33 @@ private fun MeshBuilder.drapes(
   for (side in floatArrayOf(-1f, 1f)) {
     val folds = (gap / 0.18f).toInt().coerceAtLeast(1)
     curtain(side * edge, side * opening, bottom, { top }, depth, folds)
+  }
+}
+
+/**
+ * Steel legs that carry the screen, braced behind and joined under the picture. They stand behind the frame's
+ * sides, never behind the picture itself.
+ */
+private fun MeshBuilder.stilts(place: ScreenPlacement, border: Float) {
+  val low = place.y - place.height / 2 - border
+  val top = place.y + place.height / 2 + border * 0.5f
+  val edges =
+      floatArrayOf(-1f, 1f).map { side ->
+        val at = place.wrap(side * (place.width / 2 + border * 0.6f), place.y, -0.16f)
+        val leg = V3(at.x + side * 0.03f, 0f, at.z)
+        pillow(V3(leg.x, top / 2, leg.z), V3(0.085f, top / 2, 0.085f), 0.015f, Surface.SeatFrame, 1, Triple(0, 8, 0))
+        // A splayed brace, from high on the leg down to the roof behind.
+        val foot = V3(leg.x, 0f, leg.z + 1.9f)
+        tube(4, 0.055f, Surface.SeatFrame, 6) { V3(leg.x, low + place.height * 0.55f, leg.z) * (1 - it) + foot * it }
+        for (plate in listOf(leg, foot)) {
+          pillow(plate + V3(0f, 0.03f, 0f), V3(0.24f, 0.03f, 0.24f), 0.01f, Surface.SeatFrame, 1)
+        }
+        leg
+      }
+  // Beams across, one right under the frame and one near the roof.
+  val (left, right) = edges
+  for (y in floatArrayOf(low - 0.12f, 0.45f)) {
+    tube(4, 0.055f, Surface.SeatFrame, 6) { left + (right - left) * it + V3(0f, y, 0f) }
   }
 }
 

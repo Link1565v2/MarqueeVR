@@ -173,6 +173,9 @@ class Contact(val point: V3, val normal: V3, val along: Float)
  * Built once per place, away from the main thread.
  */
 class Collider(mesh: Mesh3, private val cell: Float = 0.6f) {
+  /** All of a place, with what is there but never drawn. */
+  constructor(scene: Scene) : this(with(scene) { unseen?.let(mesh::joined) ?: mesh })
+
   private val positions = mesh.positions
   private val indices = mesh.indices
   private val cells = HashMap<Long, IntArray>()

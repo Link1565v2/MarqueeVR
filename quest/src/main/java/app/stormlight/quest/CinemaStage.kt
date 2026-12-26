@@ -14,6 +14,7 @@ import app.stormlight.cinema.CinemaLayout
 import app.stormlight.cinema.CinemaSettings
 import app.stormlight.cinema.Collider
 import app.stormlight.cinema.Figure
+import app.stormlight.cinema.Posture
 import app.stormlight.cinema.Shown
 import app.stormlight.cinema.Snack
 import app.stormlight.cinema.SnackModels
@@ -128,12 +129,24 @@ class CinemaStage(
     player.surfacePerPhoto = true
   }
 
-  /** The menu is put away while a song plays (Hide menu in StormAmp's part of it). */
-  private var menuHidden = false
+  /** The menu was asked for over a film or a song (Menu on the player bar). */
+  private var menuOver = false
 
-  fun hideMenu(hidden: Boolean) {
-    menuHidden = hidden
-    showPanel(browse, playing == null && headHeight != null && !hidden)
+  /** A song is playing, with no film: the house lights go down for it as they do for a film. */
+  var songPlaying = false
+
+  /** The menu shows while nothing is on, and when it is asked for over a film or a song. */
+  private val menuShows
+    get() = (playing == null && !musicShown) || menuOver
+
+  /** The player bar may show: a film or a song is on, and the menu isn't over it. */
+  private val barAllowed
+    get() = (playing != null || musicShown) && !menuOver
+
+  fun showMenuOver(over: Boolean) {
+    menuOver = over
+    showPanel(browse, menuShows && headHeight != null)
+    if (!barAllowed && controlsVisible) setControlsVisible(false)
   }
 
   fun showMusic(shown: Boolean) {
@@ -142,6 +155,9 @@ class CinemaStage(
     // The screen's frame and curtains fit the song's picture while it shows, and the film's again after.
     updateSurround((playing?.format?.projection ?: Projection.Flat) == Projection.Flat)
     showMusicPanel()
+    // A song has the player bar in the menu's place, as a film has.
+    showPanel(browse, menuShows && headHeight != null)
+    if (!barAllowed && controlsVisible) setControlsVisible(false)
   }
 
   private fun placeMusic() {
@@ -286,7 +302,7 @@ class CinemaStage(
             playing?.format?.projection == Projection.Flat
 
   fun setControlsVisible(visible: Boolean) {
-    controlsVisible = visible && playing != null
+    controlsVisible = visible && barAllowed
     if (controlsVisible) placePanels()
     showPanel(controls, controlsVisible)
   }
@@ -302,9 +318,9 @@ class CinemaStage(
 
   /** Called every frame. */
   fun tick() {
-    if (headHeight == null || headGuessed) measureHead()
+    if (headHeight == null || headGuessed) measureHead() else followPosture()
     placePadlock()
-    val target = if (playing?.playing == true) 0f else 1f
+    val target = if (playing?.playing == true || (playing == null && songPlaying)) 0f else 1f
     if (abs(target - houseLights) > 0.002f) {
       houseLights += (target - houseLights) * 0.03f
       updateLighting()
@@ -324,7 +340,7 @@ class CinemaStage(
   private fun measureHead() {
     val y = scene.getViewerPose().t.y
     // The floor the viewer is on now, which is level 0 until they are first seated.
-    val floor = placedFor?.let { CinemaLayout.seat(it)[1] } ?: 0f
+    val floor = placedFor?.let { CinemaLayout.seat(it)[1] + raised } ?: 0f
     val height = listOf(y - floor, y).firstOrNull { it in 0.6f..2.2f }
     if (height == null && (headGuessed || ++headTries < HEAD_TRIES)) return
     // Lying down, or a floor level set wrongly: after a couple of seconds the nearest sensible
@@ -335,31 +351,50 @@ class CinemaStage(
     placeViewer()
   }
 
+  /** How far a viewer who really sits is raised where people stand. */
+  private var raised = 0f
+  private val posture = Posture()
+
+  /**
+   * Someone who gets up or sits down where people stand is measured again: the lift that made them stand while
+   * they sat would make a giant of them.
+   */
+  private fun followPosture() {
+    val head = headHeight ?: return
+    val placed = placedFor ?: return
+    if (Venue.of(placed.environment)?.standing != true) return posture.reset()
+    val now = scene.getViewerPose().t.y - (CinemaLayout.seat(placed)[1] + raised + lift)
+    if (now !in 0.6f..2.2f || !posture.changed(now - head, SystemClock.uptimeMillis())) return
+    headHeight = now
+    placeViewer()
+  }
+
   private fun placeViewer() {
-    if (headHeight == null) return
+    val head = headHeight ?: return
+    raised = CinemaLayout.standingLift(settings, head)
     val before = placedFor
     placedFor = settings
     val seat = CinemaLayout.seat(settings)
     if (before != null && before.environment == settings.environment) {
       // Another seat, or another setting, in the same place: the viewer moves, and whichever way
       // they face stays as it is. (The scene keeps the head's heading when given no turn.)
-      scene.setViewOrigin(seat[0], seat[1] + lift, seat[2])
+      scene.setViewOrigin(seat[0], seat[1] + raised + lift, seat[2])
     } else {
       // Opening, another place, or recentring: the way the viewer looks faces the screen.
       lift = 0f
-      scene.setViewOrigin(seat[0], seat[1], seat[2], CinemaLayout.facing(settings))
+      scene.setViewOrigin(seat[0], seat[1] + raised, seat[2], CinemaLayout.facing(settings))
     }
     pointAt(null)
     placePanels()
     placeMusic()
-    showPanel(browse, playing == null && !menuHidden)
+    showPanel(browse, menuShows)
     showMusicPanel()
   }
 
   private fun placePanels() {
     val head = headHeight ?: return
     val seat = CinemaLayout.seat(settings)
-    val eye = Vector3(seat[0], seat[1] + head + lift, seat[2])
+    val eye = Vector3(seat[0], seat[1] + head + raised + lift, seat[2])
     val place = CinemaLayout.panels(settings)
     panelEye = V3(eye.x, eye.y, eye.z)
     val menu =
@@ -392,7 +427,7 @@ class CinemaStage(
   }
 
   private fun grabBar(index: Int): CinemaLayout.Handle? {
-    val shows = headHeight != null && if (index == 0) playing == null else controlsVisible
+    val shows = headHeight != null && if (index == 0) menuShows else controlsVisible
     return grabBars[index].takeIf { shows }
   }
 
@@ -446,7 +481,7 @@ class CinemaStage(
   fun releasePanel() {
     if (panelMove.held == null) return
     panelMove.release()
-    showPanel(browse, playing == null && headHeight != null && !menuHidden)
+    showPanel(browse, menuShows && headHeight != null)
     showPanel(controls, controlsVisible)
   }
 
@@ -688,7 +723,7 @@ class CinemaStage(
     if (headHeight == null) return
     lift = (lift + way * CinemaLayout.NUDGE_LIFT).coerceIn(-CinemaLayout.MAX_LIFT, CinemaLayout.MAX_LIFT)
     val seat = CinemaLayout.seat(settings)
-    scene.setViewOrigin(seat[0], seat[1] + lift, seat[2])
+    scene.setViewOrigin(seat[0], seat[1] + raised + lift, seat[2])
     placePanels()
   }
 
@@ -921,9 +956,9 @@ class CinemaStage(
       stars.setComponent(Visible(flat && environment.stars))
     }
     updateSurround(flat)
-    showPanel(browse, playing == null && headHeight != null && !menuHidden)
+    showPanel(browse, menuShows && headHeight != null)
     showMusicPanel()
-    if (playing == null && controlsVisible) setControlsVisible(false)
+    if (!barAllowed && controlsVisible) setControlsVisible(false)
   }
 
   private fun updateLighting() {
@@ -985,7 +1020,7 @@ class CinemaStage(
       Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) // The film comes first.
       val scene = checkNotNull(scenery(environment, seat.takeIf { it >= 0 }))
       val blocks = scene.mesh.blocks(BLOCK)
-      val collider = Collider(scene.mesh)
+      val collider = Collider(scene)
       activity.runOnUiThread {
         if (activity.isDestroyed || roomSeats[environment] != seat) return@runOnUiThread
         val old = rooms[environment]
@@ -1215,7 +1250,7 @@ class CinemaStage(
         pose(target, latest, latest.width / place.width)
       } else {
         val seat = CinemaLayout.seat(settings)
-        val eyes = Vector3(seat[0], seat[1] + (headHeight ?: 1.2f), seat[2])
+        val eyes = Vector3(seat[0], seat[1] + (headHeight ?: 1.2f) + raised, seat[2])
         val ahead = Quaternion(0f, CinemaLayout.facing(settings), 0f)
         target.entity.setComponents(Transform(Pose(eyes, ahead)), Scale(Vector3(1f)))
       }

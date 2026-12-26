@@ -26,15 +26,24 @@ enum class Environment(
   DriveIn("Drive-in", hasSeats = true, isHall = true),
   Starlight("Starlight", hasScenery = true),
   Void("Black void"),
-  Room("Passthrough");
+  Room("Passthrough"),
+  // Rooms send a place as its number, so new ones go last: an older app must not take one for another.
+  Rooftop("City rooftop", hasSeats = true),
+  LivingRoom("Living room", hasSeats = true),
+  Club("Music club", hasSeats = true);
 
   /** Outdoors at night. */
   val stars
-    get() = this == Starlight || this == DriveIn
+    get() = this == Starlight || this == DriveIn || this == Rooftop
 
   /** Nothing but a screen, which the viewer can put anywhere. */
   val isFree
     get() = this == Void || this == Room
+
+  companion object {
+    /** Every place in the order the menus list them: the cinemas first. */
+    val menu = entries.sortedBy { !it.hasSeats }
+  }
 }
 
 enum class Seat(val label: String) {
@@ -174,7 +183,7 @@ object VideoFormats {
 object CinemaLayout {
   const val MIN_SCALE = 0.4f
   const val MAX_SCALE = 1.1f
-  private const val EYE_HEIGHT = 1.2f
+  private const val EYE_HEIGHT = Venue.SEATED_EYES
   private const val MAX_PITCH = 80f
 
   /** The screen sizes to choose from. */
@@ -187,6 +196,16 @@ object CinemaLayout {
 
   fun floor(settings: CinemaSettings): V3 =
       Venue.of(settings.environment)?.let { it.chairs[chair(settings)] } ?: V3(0f, 0f, 0f)
+
+  /** How high the viewer's eyes belong above the floor they are on: standing in a club, seated elsewhere. */
+  fun eyeHeight(settings: CinemaSettings): Float = Venue.of(settings.environment)?.eyeHeight ?: EYE_HEIGHT
+
+  /**
+   * How far to raise a viewer whose real eyes are [head] above their real floor. Where people stand, someone on
+   * their sofa is lifted to stand with the rest. Someone who really stands isn't: they keep their own height.
+   */
+  fun standingLift(settings: CinemaSettings, head: Float): Float =
+      if (Venue.of(settings.environment)?.standing == true) max(0f, Venue.STANDING_EYES - head) else 0f
 
   /** The chair the viewer sits in, as an index into [Venue.chairs], or -1 without chairs. */
   fun chair(settings: CinemaSettings): Int {
@@ -207,8 +226,16 @@ object CinemaLayout {
     val venue = Venue.of(settings.environment) ?: return null
     val own = chair(settings)
     val reach = chairHalf(venue)
-    val low = venue.chairHeight * 0.55f
+    val low = venue.pointLow
     val high = venue.chairHeight * 1.75f
+    // Where people stand, pointing at the floor means the spot there, whoever could stand in between.
+    if (venue.standing && direction.y < -0.02f) {
+      val near = venue.chairs.indices.filter { it != own }.map { i ->
+        val spot = venue.chairs[i]
+        i to (origin + direction * ((spot.y - origin.y) / direction.y) - spot).length()
+      }
+      near.minByOrNull { it.second }?.takeIf { it.second < SPOT_REACH }?.let { return it.first }
+    }
     // The chair whose upright line, from its seat to the top of its back, the pointer passes
     // closest to, by angle, so a far chair is as easy to aim at as its size on screen allows.
     // Aiming at any part of a chair picks it, even one mostly hidden behind another.
@@ -233,6 +260,9 @@ object CinemaLayout {
 
   /** How far off a far chair a pointer may be, as a slope: about 2.6 degrees. */
   private const val FAR_AIM = 0.045f
+
+  /** How far from a spot on the floor still means it, in metres. */
+  private const val SPOT_REACH = 0.5f
 
   private val halves = HashMap<Venue, Float>()
 
@@ -288,7 +318,7 @@ object CinemaLayout {
     val venue = Venue.of(settings.environment) ?: return null
     val floor = venue.chairs.getOrNull(index) ?: return null
     val car = venue.chairReach > 1f
-    val middle = floor + V3(0f, venue.chairHeight + if (car) 0.9f else 0.52f, 0f)
+    val middle = floor + V3(0f, venue.chairHeight + venue.haloLift, 0f)
     val far = viewer?.let { (middle - it).length() * 0.012f } ?: 0f
     return middle to max(if (car) 0.28f else 0.1f, far)
   }

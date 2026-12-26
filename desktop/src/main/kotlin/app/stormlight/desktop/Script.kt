@@ -150,6 +150,7 @@ class Script(file: File, private val window: MainWindow) {
       "viz" -> music.setVisualiser(music.state.value.visualiser == app.stormlight.stormamp.Visualiser.Off)
       "menu" -> music.vizMenu()
       "hide" -> music.hideMenu()
+      "big" -> window.change { it.showMenu(true) }
       "mback" -> music.vizMenuBack()
       "mpick" -> music.state.value.vizMenu?.rows?.getOrNull(n)?.let(music::vizPick)
       "mmore" -> music.state.value.vizMenu?.rows?.getOrNull(n)?.let(music::vizMore)

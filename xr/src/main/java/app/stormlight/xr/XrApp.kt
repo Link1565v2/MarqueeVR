@@ -84,7 +84,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
 
   val player = QuestPlayer(activity.applicationContext)
   val video = VideoFeed(player, copy)
-  private val environments = MutableStateFlow(Environment.entries - Environment.Room)
+  private val environments = MutableStateFlow(Environment.menu - Environment.Room)
 
   /**
    * For testing with tools/fake_plex.py: a file called "test-account" in the app's own folder on the
@@ -182,7 +182,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
 
   /** Passthrough is only offered when the headset can do it. */
   fun setPassthrough(available: Boolean) {
-    val offered = if (available) Environment.entries else Environment.entries - Environment.Room
+    val offered = if (available) Environment.menu else Environment.menu - Environment.Room
     environments.value = offered
     onUi {
       val cinema = model.cinema.value
@@ -215,7 +215,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
   private fun Controls() =
       QuestUi(model) {
         val places by environments.collectAsState()
-        ControlsPanel(model, places, onSheet = { sheetOpen = it }, together = together, onFilled = { barFilled = it }, sharpFilm = true) {
+        ControlsPanel(model, places, onSheet = { sheetOpen = it }, together = together, onFilled = { barFilled = it }, sharpFilm = true, music = music) {
           showControls(false)
         }
       }
@@ -247,7 +247,8 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
    */
   @Volatile private var barFilled = 1f
   private var lastActivity = 0L
-  private var wasPlaying = false
+  /** What the player bar was last up for: nothing (0), a film (1) or a song (2). */
+  private var wasPlaying = 0
   private var wasFailed = false
   private var shownInvite: app.stormlight.party.OpenRoom? = null
 
@@ -255,8 +256,12 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
   fun updateBoards(stage: Stage) {
     placement = stage.placement
     val playing = model.playing.value
-    if (playing == null) controlsVisible = false else if (!wasPlaying) showControls(true)
-    wasPlaying = playing != null
+    val song = music.state.value.now.takeIf { playing == null }
+    // The bar comes up for a film or a song as it starts, and again when the menu over it is put away.
+    val barFor = if (!music.barMode) 0 else if (playing != null) 1 else 2
+    if (barFor == 0) controlsVisible = false else if (barFor != wasPlaying) showControls(true)
+    wasPlaying = barFor
+    stage.songPlaying = song?.playing == true && song.error == null
     // An invitation during a film brings up the player bar, where it shows, and keeps it up.
     val invite = together.state.value.invite
     if (invite != null && playing != null && invite !== shownInvite) showControls(true)
@@ -266,6 +271,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
     wasFailed = playing?.error != null
     val idle = model.barHide.value.due((System.nanoTime() - lastActivity) / 1_000_000)
     if (idle && invite == null && playing?.playing == true && playing.error == null) controlsVisible = false
+    if (idle && stage.songPlaying && !sheetOpen) controlsVisible = false
 
     val eye = stage.eye
     val (browse, controls, subtitles) = boards
@@ -275,9 +281,9 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
     stage.page = page
     boards[3].board =
         page?.let { Board(Vector3f(it.x, it.y, it.z), it.width, it.height, -toRadians(it.pitch), toRadians(it.yaw)) }
-    // The menu stays while a song plays: it is where the song is picked and controlled (unless put away there).
+    // The menu gives way to the player bar while a film or a song is on, unless it is asked for over them.
     browse.board =
-        if (playing == null && !(musicShown && music.state.value.menuHidden)) {
+        if (barFor == 0) {
           val cinema = model.cinema.value
           val place = CinemaLayout.panels(cinema)
           val at = CinemaLayout.turn(cinema, place.menu)
@@ -410,8 +416,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
 
   /** Shows or hides the player bar, as a middle click does with the mouse. */
   fun togglePlayerBar() {
-    if (model.playing.value != null) showControls(!controlsVisible)
-    else if (music.onScreen) onUi { music.toggleMenu() }
+    if (music.barMode) showControls(!controlsVisible)
   }
 
   /** Puts the player bar away, as a right click does with the mouse. */
@@ -437,16 +442,17 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
   fun back() {
     // The jump line goes first, if it shows; the next press goes on to the rest.
     if (hideAim()) return
-    if (model.playing.value != null) {
+    if (music.barMode) {
       if (controlsVisible) showControls(false)
     } else {
-      // A menu put away for a song comes back first; then StormAmp's part of it goes back a page of its own.
-      onUi { if (!music.showMenu() && !files.back() && !music.back()) model.back() }
+      // A page back inside Files or StormAmp's part of the menu, or else in the menu itself.
+      onUi { if (!files.back() && !music.back()) model.back() }
     }
   }
 
   fun togglePlaying() {
     if (model.playing.value != null) onUi { model.togglePlaying() }
+    else if (music.barMode) onUi { music.toggle() }
   }
 
   fun seek(ms: Long) {
@@ -454,7 +460,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
   }
 
   private fun wake() {
-    if (model.playing.value != null && !controlsVisible) showControls(true)
+    if (music.barMode && !controlsVisible) showControls(true)
   }
 
   /** The chair the pointer is on, while the pointer shows. */
@@ -699,7 +705,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
     val since = middleSince[i]
     middleSince[i] = if (down) now else 0L
     if (model.handsLocked.value) return
-    val playing = model.playing.value != null
+    val playing = music.barMode
     if (down && playing) toggleBarByHand(now)
     if (!down && !playing && since != 0L && now - since < BACK_TAP) back()
   }
@@ -712,7 +718,7 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
       handBeamUntil = 0L
       hideAim()
     } else handBeamUntil = now + HAND_BEAM
-    if (model.playing.value != null) showControls(!lock)
+    if (music.barMode) showControls(!lock)
   }
 
   /** The thumb swiped or tapped on the side of the index finger, as in the Meta version. */

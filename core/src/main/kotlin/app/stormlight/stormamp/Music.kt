@@ -110,8 +110,6 @@ data class MusicState(
     val vizMenu: VizMenu? = null,
     /** Why the menu has nothing to show, when it hasn't. */
     val vizMenuNote: String? = null,
-    /** The whole menu is put away while the song plays, to leave the big screen clear ([Music.hideMenu]). */
-    val menuHidden: Boolean = false,
 )
 
 /** What the big screen shows with a song; [Off] is the cover and names alone. */
@@ -382,6 +380,8 @@ class Music(private val scope: CoroutineScope, private val model: AppModel, priv
     // A video of StormAmp's, or a film, gives way.
     resume = null
     if (model.playing.value != null) model.closePlayer()
+    // The song has the small player bar, as a film has; the menu comes back from there.
+    model.showMenu(false)
     report("stopped")
     _state.update { it.copy(now = NowPlaying(queue, at, from, book = book)) }
     start(startMs)
@@ -505,10 +505,9 @@ class Music(private val scope: CoroutineScope, private val model: AppModel, priv
     drop()
   }
 
-  /** The viewer left StormAmp's part of the menu: songs play only there. */
+  /** The viewer left StormAmp's part of the menu. The song carries on until something else is played. */
   fun leave() {
     shown = false
-    stop()
   }
 
   /** True while StormAmp's part of the menu is open on its Search page: what is typed goes to [type]. */
@@ -524,6 +523,14 @@ class Music(private val scope: CoroutineScope, private val model: AppModel, priv
   val onScreen
     get() = _state.value.now != null && model.playing.value == null
 
+  /** A film or a song is on. */
+  val mediaOn
+    get() = _state.value.now != null || model.playing.value != null
+
+  /** The player bar has the say: something is on, and the menu wasn't asked for over it ([AppModel.menuOver]). */
+  val barMode
+    get() = mediaOn && !model.menuOver.value
+
   /** Forgets the song without touching the player, which something else has now. */
   private fun drop() {
     if (_state.value.now == null) return
@@ -531,7 +538,8 @@ class Music(private val scope: CoroutineScope, private val model: AppModel, priv
     session = ""
     tickJob?.cancel()
     menuJob?.cancel()
-    _state.update { it.copy(now = null, vizMenuOpen = false, vizMenu = null, vizMenuNote = null, menuHidden = false) }
+    _state.update { it.copy(now = null, vizMenuOpen = false, vizMenu = null, vizMenuNote = null) }
+    if (model.playing.value == null) model.showMenu(false)
   }
 
   // ---- Playing videos ----
@@ -550,20 +558,8 @@ class Music(private val scope: CoroutineScope, private val model: AppModel, priv
     }
   }
 
-  /** Puts the menu away while a song plays, so nothing stands in front of the big screen. */
-  fun hideMenu() = _state.update { it.copy(menuHidden = it.now != null) }
-
-  /** Brings the menu back. False when it wasn't away. */
-  fun showMenu(): Boolean {
-    if (!_state.value.menuHidden) return false
-    _state.update { it.copy(menuHidden = false) }
-    return true
-  }
-
-  /** Away or back, as a tap at nothing does with the player bar during a film. Nothing without a song. */
-  fun toggleMenu() {
-    if (!showMenu()) hideMenu()
-  }
+  /** Puts the menu away for the small player bar, so less stands in front of the big screen. */
+  fun hideMenu() = model.showMenu(false)
 
   /** StormAmp's visualisers on the big screen, or the cover alone. */
   fun setVisualiser(on: Boolean) =
@@ -805,11 +801,10 @@ class Music(private val scope: CoroutineScope, private val model: AppModel, priv
     val ranOut = videoRanOut
     resume = null
     videoRanOut = false
-    if (!shown) return
     scope.launch {
       // (This is told before the video is quite gone: wait for that, and leave it be if something else started.)
       withTimeoutOrNull(2000) { model.playing.first { it == null }.let { true } } ?: return@launch
-      if (!shown || _state.value.now != null) return@launch
+      if (_state.value.now != null) return@launch
       val index = if (ranOut && back.hasNext) back.index + 1 else back.index
       if (ranOut && !back.hasNext) return@launch
       play(back.queue, index, back.from, back.book)

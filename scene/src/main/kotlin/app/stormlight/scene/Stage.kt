@@ -96,6 +96,7 @@ class Stage(private val player: VideoSource, perVertexLight: Boolean = false, pr
               "mat4 camera", "vec4 eye")
       else program(ROOM_VERTEX, ROOM_FRAGMENT.replace("//LIGHTING", lighting()), "mat4 camera", "vec4 eye")
   private val image = program(IMAGE_VERTEX, IMAGE_FRAGMENT, "mat4 camera", "vec4 part")
+  private val model = program(MODEL_VERTEX, MODEL_FRAGMENT, "mat4 camera")
   private val points = program(STAR_VERTEX, STAR_FRAGMENT, "mat4 camera")
 
   /** Random greys for fabric, carpet and wood, where they are looked up. */
@@ -158,7 +159,7 @@ class Stage(private val player: VideoSource, perVertexLight: Boolean = false, pr
   private var shape: Any? = null
   private var houseLights = 1f
 
-  /** Where the viewer's eyes are when they sit down and look straight ahead. */
+  /** Where the viewer's eyes are when they look straight ahead, sitting down or, where people stand, standing. */
   var eye = Vector3f(0f, EYE_HEIGHT, 0f)
     private set
 
@@ -227,15 +228,18 @@ class Stage(private val player: VideoSource, perVertexLight: Boolean = false, pr
    */
   var page: ScreenPlacement? = null
 
+  /** A song is playing, with no film: the house lights go down for it as they do for a film. */
+  var songPlaying = false
+
   /** Once per frame, before drawing the eyes. */
   fun update(playing: PlayingState?, settings: CinemaSettings, seconds: Float) {
     this.settings = settings
     format = playing?.format ?: VideoFormat()
     val seat = CinemaLayout.seat(settings)
-    eye = Vector3f(seat[0], seat[1] + EYE_HEIGHT + lift, seat[2])
+    eye = Vector3f(seat[0], seat[1] + CinemaLayout.eyeHeight(settings) + lift, seat[2])
     facing = Math.toRadians(CinemaLayout.facing(settings).toDouble()).toFloat()
     updateVideo(playing)
-    val target = if (playing?.playing == true) 0f else 1f
+    val target = if (playing?.playing == true || (playing == null && songPlaying)) 0f else 1f
     houseLights += (target - houseLights) * (1 - Math.pow(0.1, seconds.toDouble())).toFloat()
   }
 
@@ -515,26 +519,24 @@ class Stage(private val player: VideoSource, perVertexLight: Boolean = false, pr
   }
 
   private fun drawModels(cameras: List<Matrix4f>) {
-    val seen = controllerModels.filterIndexed { i, model -> model.shown && controllers.getOrNull(i) != null }
+    val seen = controllerModels.filterIndexed { i, one -> one.shown && controllers.getOrNull(i) != null }
     if (seen.isEmpty()) return
     glEnable(GL_DEPTH_TEST)
+    model.use()
+    // (The cameras turn the app's z round, and the models point OpenGL's way already.)
+    cameras.forEachIndexed { i, camera -> model.set("camera", i, Matrix4f(camera).scale(1f, 1f, -1f)) }
     // Dimmer with the house lights, so they don't glow in front of the film.
     val k = 0.35f + 0.65f * houseLights
-    for (model in seen) {
-      // (The model's z points OpenGL's way already, and the cameras turn the app's round.)
-      val place = Matrix4f().scale(1f, 1f, -1f).mul(model.at!!)
-      cameras.forEachIndexed { i, camera -> image.set("camera", i, Matrix4f(camera).mul(place)) }
-      for (part in model.parts) {
-        val c = part.colour
-        image.set("opaque", if (part.seeThrough) 0f else 1f, 0f, 0f, 0f)
-        val a = if (part.seeThrough) c[3] else 1f
-        image.set("tint", k * a * c[0], k * a * c[1], k * a * c[2], a)
-        glBindTexture(GL_TEXTURE_2D, (part.picture ?: shade).id)
-        part.mesh.draw()
-      }
+    for ((part, place) in seen.flatMap { it.placed() }) {
+      model.set("place", place)
+      val c = part.colour
+      val a = if (part.seeThrough) c[3] else 1f
+      model.set("tint", k * a * c[0], k * a * c[1], k * a * c[2], a)
+      model.set("look", k, if (part.seeThrough) 0f else 1f, part.from.cut, 0f)
+      glBindTexture(GL_TEXTURE_2D, (part.picture ?: white).id)
+      part.mesh.draw()
     }
-    cameras.forEachIndexed { i, camera -> image.set("camera", i, camera) }
-    image.set("opaque", 0f, 0f, 0f, 0f)
+    image.use()
     glBindTexture(GL_TEXTURE_2D, white.id)
     glDisable(GL_DEPTH_TEST)
   }
@@ -776,7 +778,7 @@ class Stage(private val player: VideoSource, perVertexLight: Boolean = false, pr
           chair to
               CompletableFuture.supplyAsync {
                 checkNotNull(scenery(environment, chair.takeIf { it >= 0 })).let {
-                  Triple(it, RoomBlocks(it.mesh), Collider(it.mesh))
+                  Triple(it, RoomBlocks(it.mesh), Collider(it))
                 }
               }
       return shown
@@ -1050,6 +1052,43 @@ class Stage(private val player: VideoSource, perVertexLight: Boolean = false, pr
           if (opaque.x > 0.5) outColor.a = 1.0;
           if (outColor.a < 0.004) discard;
           if (opaque.x > 1.5) outColor = vec4(0.0);
+        }
+        """
+
+    private const val MODEL_VERTEX =
+        """
+        layout(location = 0) in vec3 position;
+        layout(location = 1) in vec2 uv;
+        layout(location = 2) in vec3 normal;
+        uniform mat4 camera;
+        uniform mat4 place;
+        out vec2 vUv;
+        out vec3 vNormal;
+        void main() {
+          vUv = uv;
+          vNormal = mat3(place) * normal;
+          gl_Position = camera * (place * vec4(position, 1.0));
+        }
+        """
+
+    // look: how bright the light on it is, 1 when it can't be seen through, and the least cover that isn't a hole.
+    private const val MODEL_FRAGMENT =
+        """
+        in vec2 vUv;
+        in vec3 vNormal;
+        uniform sampler2D picture;
+        uniform vec4 tint;
+        uniform vec4 look;
+        out vec4 outColor;
+        void main() {
+          outColor = texture(picture, vUv);
+          if (outColor.a < look.z) discard;
+          outColor *= tint;
+          if (look.y > 0.5) outColor.a = 1.0;
+          else outColor.rgb *= texture(picture, vUv).a;
+          // From above, with a little sheen, or black controllers would have no shape in the dark.
+          float up = 0.5 + 0.5 * normalize(vNormal).y;
+          outColor.rgb = outColor.rgb * (0.35 + 0.65 * up) + 0.035 * look.x * up * up * outColor.a;
         }
         """
 

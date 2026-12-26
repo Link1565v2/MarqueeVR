@@ -20,8 +20,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.LocationCity
+import androidx.compose.material.icons.filled.Nightlife
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.Theaters
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Weekend
 import androidx.compose.material3.Icon
@@ -107,6 +110,9 @@ private val Environment.icon
       when (this) {
         Environment.Lounge -> Icons.Default.Weekend
         Environment.DriveIn -> Icons.Default.DirectionsCar
+        Environment.Club -> Icons.Default.Nightlife
+        Environment.Rooftop -> Icons.Default.LocationCity
+        Environment.LivingRoom -> Icons.Default.Tv
         Environment.Starlight -> Icons.Default.NightsStay
         Environment.Void -> Icons.Default.DarkMode
         Environment.Room -> Icons.Default.Visibility
@@ -119,8 +125,11 @@ private val Environment.about
         Environment.Theatre -> "A cinema hall with rows of seats"
         Environment.Palace -> "A grand old picture palace"
         Environment.Giant -> "A hall with a screen that fills your view"
-        Environment.Lounge -> "A small room, close to the screen"
+        Environment.Lounge -> "A private screening room with recliners"
         Environment.DriveIn -> "Outdoors among the cars, at night"
+        Environment.Club -> "Standing room at a small gig, by the stage"
+        Environment.Rooftop -> "Sofas and deckchairs high above the city lights"
+        Environment.LivingRoom -> "At home on the couch, with a 100-inch TV"
         Environment.Starlight -> "A screen under the night sky"
         Environment.Void -> "Just the screen, in the dark"
         Environment.Room -> "The screen in your own room"

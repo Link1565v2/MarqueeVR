@@ -3,21 +3,25 @@ package app.stormlight.desktop
 import app.stormlight.SoundDevices
 import app.stormlight.SoundState
 import app.stormlight.Store
-import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.Mixer
 import kotlin.concurrent.thread
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/** Whether this run must not be heard (see [Options.silent]). Set once, before anything can play. */
+object Silence {
+  @Volatile var on = false
+}
+
 /**
  * The PC's speakers and microphones. Automatic means the headset's own while one is in use (found
- * by its name), otherwise Windows' default. A picked device is used whenever it's plugged in.
+ * by its name), otherwise the system's default. A picked device is used whenever it's plugged in.
  * Devices are looked for again every few seconds, so a headset switched on later is found.
  */
 class DesktopSound(private val store: Store, private val player: MpvPlayer, private val voice: DesktopVoice) : SoundDevices {
   private val _state =
-      MutableStateFlow(SoundState(speaker = store.get(KEY_SPEAKER), microphone = store.get(KEY_MICROPHONE)))
+      MutableStateFlow(
+          SoundState(speaker = store.get(KEY_SPEAKER), microphone = store.get(KEY_MICROPHONE), systemDefault = PcSystem.current.defaultSound))
   override val state: StateFlow<SoundState> = _state.asStateFlow()
   private var playerDevice: String? = "unset"
   @Volatile private var closed = false
@@ -67,9 +71,8 @@ class DesktopSound(private val store: Store, private val player: MpvPlayer, priv
   @Synchronized
   override fun refresh() {
     if (closed) return
-    val mixers = AudioSystem.getMixerInfo().filter { it.description.startsWith("Direct Audio Device") }
-    val speakers = mixers.filter { it.description.endsWith("Playback") && it.name != "Primary Sound Driver" }.map(Mixer.Info::getName)
-    val microphones = mixers.filter { it.description.endsWith("Capture") && it.name != "Primary Sound Capture Driver" }.map(Mixer.Info::getName)
+    val speakers = PcSystem.current.voices.speakers()
+    val microphones = PcSystem.current.voices.microphones()
     val was = _state.value
     val speakerNow = was.speaker?.takeIf { it in speakers } ?: speakers.takeIf { headset }?.firstOrNull(::isHeadset)
     val microphoneNow = was.microphone?.takeIf { it in microphones } ?: microphones.takeIf { headset }?.firstOrNull(::isHeadset)

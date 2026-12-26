@@ -96,7 +96,7 @@ internal val LocalNarrow = compositionLocalOf { false }
 @Composable
 fun BrowsePanel(
     model: AppModel,
-    environments: List<Environment> = Environment.entries,
+    environments: List<Environment> = Environment.menu,
     together: Together? = null,
     sound: SoundDevices? = null,
     /** Typing on the menu's own keys (a headset), not the device's keyboard. */
@@ -109,6 +109,8 @@ fun BrowsePanel(
     files: Files? = null,
     /** On a PC with Steam: puts the app back in Steam's library, and says whether that could start. */
     steam: (() -> Boolean)? = null,
+    /** What Settings has only on some PCs. */
+    pc: PcSettings = PcSettings(),
     /** On a PC: Settings offers just the film, full screen on the monitor with no cinema. */
     plain: Boolean = false,
     /** On a PC's monitor: the menu of full screen cinema, full screen film and a window. */
@@ -145,7 +147,7 @@ fun BrowsePanel(
   // StormAmp's page of connections, over its library, while the viewer asks for it or none is connected.
   var connection by remember { mutableStateOf(false) }
   val songs = music?.state?.collectAsState()?.value
-  // Songs play only while the viewer is in StormAmp's part of the menu, or picks a place over it.
+  // A song carries on when the viewer leaves StormAmp's part of the menu; only what is typed stops going there.
   LaunchedEffect(side) {
     if (side != SidePage.StormAmp && !(side == SidePage.Cinema && before == SidePage.StormAmp)) music?.leave()
   }
@@ -175,8 +177,10 @@ fun BrowsePanel(
           CompositionLocalProvider(LocalPointerKeyboard provides keyboard) {
           val pages: @Composable (Modifier) -> Unit = { modifier ->
             Column(modifier) {
+            // A film or a song that carries on behind the menu, with the way back to its player bar.
+            NowStrip(model, music, inMusic = side == SidePage.StormAmp && songs?.connected == true && !connection)
             Box(Modifier.weight(1f).fillMaxWidth()) {
-              if (side == SidePage.Settings) SettingsPage(state, model, sound != null, steam, plain, signedOut, files != null, updates) { side = it }
+              if (side == SidePage.Settings) SettingsPage(state, model, sound != null, steam, pc, plain, signedOut, files != null, updates) { side = it }
               else if (side == SidePage.Colours) MenuColourPage(model) { side = SidePage.Settings }
               else if (side == SidePage.Sound && sound != null) SoundPage(sound)
               else if (side == SidePage.Libraries) LibrariesPage(state, model)

@@ -27,11 +27,29 @@ abstract class Venue(
   /** The chairs that [Seat.Front], [Seat.Middle] and [Seat.Back] stand for, from [chairs]. */
   protected abstract val presets: List<Int>
 
+  /** True where people stand rather than sit: the [chairs] are then spots to stand on. */
+  open val standing = false
+
+  /** How high a viewer's eyes are above the floor under them. */
+  val eyeHeight
+    get() = if (standing) STANDING_EYES else SEATED_EYES
+
   /** How high above its floor a chair's mark floats, and how far a pointer may miss it. */
   open val chairHeight = 0.55f
   open val chairReach = 0.33f
 
+  /** The part of a chair a pointer can be on to pick it, from its floor. */
+  open val pointLow
+    get() = chairHeight * 0.55f
+
+  /** How far over its mark a chair's halo floats, and how big that is. */
+  open val haloLift
+    get() = if (chairReach > 1f) 0.9f else 0.52f
+
   fun chairOf(seat: Seat): Int = presets[seat.ordinal]
+
+  /** What the menu calls those three seats. */
+  open val seatNames: List<String> = Seat.entries.map { it.label }
 
   /**
    * Where the ring for a jump to a chair sits, above its floor: on the seat, or over a car's roof.
@@ -66,7 +84,7 @@ abstract class Venue(
    * the seats do, turned only partly towards the middle of the screen, so a seat at the side or
    * near the front doesn't swing the view round. The viewer turns their head for the rest.
    */
-  fun facing(floor: V3): Float {
+  open fun facing(floor: V3): Float {
     val screen = atan2(-floor.x, screenZ - floor.z) * 180 / PI.toFloat()
     return (screen * 0.45f).coerceIn(-MAX_FACING, MAX_FACING)
   }
@@ -85,6 +103,10 @@ abstract class Venue(
     /** The most a seat turns the view from straight ahead, in degrees. */
     const val MAX_FACING = 18f
 
+    /** Eye level sitting down, and standing up. */
+    const val SEATED_EYES = 1.2f
+    const val STANDING_EYES = 1.62f
+
     fun of(environment: Environment): Venue? =
         when (environment) {
           Environment.Theatre -> Classic
@@ -92,6 +114,9 @@ abstract class Venue(
           Environment.Giant -> Giant
           Environment.Lounge -> Lounge
           Environment.DriveIn -> DriveIn
+          Environment.Rooftop -> Rooftop
+          Environment.LivingRoom -> LivingRoom
+          Environment.Club -> Club
           else -> null
         }
   }

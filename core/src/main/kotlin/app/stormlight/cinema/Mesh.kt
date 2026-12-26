@@ -42,6 +42,13 @@ class Mesh3(
   val vertexCount
     get() = positions.size / 3
 
+  /** This and [other] as one mesh. */
+  fun joined(other: Mesh3) =
+      Mesh3(
+          positions + other.positions, normals + other.normals, uvs + other.uvs, colors + other.colors,
+          indices + IntArray(other.indices.size) { other.indices[it] + vertexCount },
+      )
+
   /**
    * Cuts the mesh into blocks about [size] metres across, so a headset can skip the ones that are
    * out of view. Every triangle ends up in exactly one block.
@@ -140,6 +147,21 @@ enum class Surface {
   Suede,
   /** Gloss black plastic around a car's screens and switches. */
   GlossBlack,
+  /** Timber boards running towards the screen. */
+  Deck,
+  Brick,
+  Concrete,
+  Linen,
+  Teal,
+  Rust,
+  /** Grey couch cloth. */
+  Flannel,
+  Oak,
+  Rug,
+  /** A light wall. */
+  Paint,
+  /** The sky after sunset. */
+  Dusk,
 }
 
 /** A house light. Brightness halves at [reach] metres. */

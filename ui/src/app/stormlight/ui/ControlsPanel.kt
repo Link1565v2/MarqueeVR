@@ -24,13 +24,14 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Forward30
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
-import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Theaters
 import androidx.compose.material3.CircularProgressIndicator
@@ -61,6 +62,7 @@ import app.stormlight.cinema.Environment
 import app.stormlight.cinema.PadAction
 import app.stormlight.cinema.Projection
 import app.stormlight.cinema.Seat
+import app.stormlight.cinema.Venue
 import app.stormlight.cinema.Stereo
 import app.stormlight.playback.Quality
 import kotlin.math.roundToInt
@@ -85,11 +87,13 @@ private enum class Sheet {
  * [view]: on a PC's monitor, the menu of full screen cinema, full screen film and a window.
  * [cinema]: false where there is no cinema to set up (a phone, which only shows the film).
  * [onHide] puts the bar away until the viewer asks for it again.
+ * [music]: StormAmp's songs, which have this bar too while one is on and no film is ([MusicBar]).
+ * [menuButton]: the menu can be brought up over the film (not on a phone, where the film has the whole screen).
  */
 @Composable
 fun ControlsPanel(
     model: AppModel,
-    environments: List<Environment> = Environment.entries,
+    environments: List<Environment> = Environment.menu,
     onSheet: (Boolean) -> Unit = {},
     together: app.stormlight.party.Together? = null,
     onFilled: (Float) -> Unit = {},
@@ -97,6 +101,8 @@ fun ControlsPanel(
     plain: Boolean = false,
     cinema: Boolean = true,
     view: ViewSwitch? = null,
+    music: app.stormlight.stormamp.Music? = null,
+    menuButton: Boolean = true,
     onHide: () -> Unit,
 ) {
   FollowMenuColour(model)
@@ -104,6 +110,10 @@ fun ControlsPanel(
   val calm =
       remember(model) { model.playing.map { it?.copy(positionMs = 0) }.distinctUntilChanged() }
   val playing by calm.collectAsState(model.playing.value)
+  if (playing == null) {
+    if (music != null) MusicBar(music, model, together, onSheet, onFilled, view?.let { { it.pick(ViewMode.FilmFull) } }, onHide)
+    return
+  }
   val state = playing ?: return
   val photo by model.photos.place.collectAsState()
   // Starts closed for each film. (In a slideshow it stays.)
@@ -153,7 +163,7 @@ fun ControlsPanel(
         }
       }
     }
-    Transport(state, model, sheet, plain, cinema, view, menu, onHide) { sheet = if (sheet == it) Sheet.None else it }
+    Transport(state, model, sheet, plain, cinema, view, menu, menuButton, onHide) { sheet = if (sheet == it) Sheet.None else it }
   }
   }
 }
@@ -167,6 +177,7 @@ private fun Transport(
     cinema: Boolean,
     view: ViewSwitch?,
     menu: MenuBounds,
+    menuButton: Boolean,
     onHide: () -> Unit,
     onSheet: (Sheet) -> Unit,
 ) {
@@ -220,8 +231,10 @@ private fun Transport(
           model.setPlainFilm(!on)
         }
       }
-      RoundButton(Icons.Default.KeyboardArrowDown, "Hide the player bar", size = 48.dp) { onHide() }
-      RoundButton(Icons.Default.Close, "Stop and go back", size = 48.dp) { model.closePlayer() }
+      // The menu, over the film as it plays; Stop ends the film; the cross only puts this bar away.
+      if (menuButton) Pill("Menu", icon = Icons.Default.Menu) { model.showMenu(true) }
+      Pill("Stop", icon = Icons.Default.Stop) { model.closePlayer() }
+      RoundButton(Icons.Default.Close, "Hide the player bar", size = 48.dp) { onHide() }
     }
 
     if (!state.isPhoto) SeekBar(model, enabled = !guest)
@@ -366,12 +379,16 @@ private fun CinemaSheet(model: AppModel, environments: List<Environment>) {
     model.setCinema(cinema.copy(environment = it))
   }
   if (cinema.environment.hasSeats) {
+    val venue = Venue.of(cinema.environment)
+    val names = venue?.seatNames ?: Seat.entries.map { it.label }
+    val standing = venue?.standing == true
     // None is picked after jumping to another chair.
-    Choices("Seat", Seat.entries, cinema.seat.takeIf { cinema.chair < 0 }, { it.label }) {
+    Choices(if (standing) "Spot" else "Seat", Seat.entries, cinema.seat.takeIf { cinema.chair < 0 }, { names[it.ordinal] }) {
       model.setCinema(cinema.copy(seat = it, chair = -1))
     }
     Label(
-        "Or point at any seat and press ${pads.names(PadAction.Select)} to sit there.",
+        if (standing) "Or point at any spot on the floor and press ${pads.names(PadAction.Select)} to stand there."
+        else "Or point at any seat and press ${pads.names(PadAction.Select)} to sit there.",
         Modifier.padding(top = 6.dp),
         size = 15,
         color = Palette.Muted,
@@ -381,7 +398,7 @@ private fun CinemaSheet(model: AppModel, environments: List<Environment>) {
     }
     if (cinema.snacks) {
       Label(
-          "Reach into the bowl or the tub beside you and hold ${pads.names(PadAction.Grab)}. Let go to throw.",
+          "Reach into the bowl or the tub ${if (standing) "in front of" else "beside"} you and hold ${pads.names(PadAction.Grab)}. Let go to throw.",
           size = 15,
           color = Palette.Muted,
           lines = 2,

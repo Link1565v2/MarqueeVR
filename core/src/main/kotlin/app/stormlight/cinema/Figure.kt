@@ -89,6 +89,26 @@ object AvatarModels {
   private val bodies = HashMap<Int, Mesh3>()
   private val hands = HashMap<Int, Mesh3>()
 
+  /** From the hips at y = 0 down to the floor [LEGS] below, for people who stand. Faces +Z. */
+  val legs: Mesh3 by lazy {
+    MeshBuilder()
+        .apply {
+          openness = { 1f }
+          pillow(V3(0f, -0.06f, 0f), V3(0.13f, 0.1f, 0.085f), 0.07f, Surface.SeatBlue, 3, glow = 0.15f)
+          for (side in floatArrayOf(-1f, 1f)) {
+            lathe(
+                V3(side * 0.075f, -LEGS, 0f), listOf(0.05f to 0.06f, 0.055f to 0.45f, 0.072f to LEGS - 0.08f),
+                Surface.SeatBlue, 12, glow = 0.15f)
+            ball(V3(side * 0.08f, 0.045f - LEGS, 0.04f), V3(0.052f, 0.045f, 0.115f), Surface.PaintCream, 7, glow = 0.1f)
+          }
+        }
+        .build(emptyList(), light)
+  }
+
+  /** How long they are, and how far under a head they begin: just inside the body. */
+  const val LEGS = 1.04f
+  const val HIPS = 0.58f
+
   private fun colour(index: Int) = colours[index.mod(colours.size)]
 
   /** Faces +Z, centred between the eyes. */

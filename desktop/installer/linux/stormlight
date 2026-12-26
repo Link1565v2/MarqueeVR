@@ -1,0 +1,64 @@
+#!/bin/sh
+# Starts StormLight on Linux: what StormLight.exe is on Windows.
+# With nothing after it, it opens the cinema (and the icon by the clock, where the desktop has a place for one).
+usage() {
+  cat <<'TEXT'
+stormlight               open StormLight
+stormlight --window      open it on the monitor this once, without looking for a headset
+stormlight --play        open it with the headset, and wait until it closes (for Steam)
+stormlight --background  only the icon by the clock, which passes friends on to your rooms
+stormlight --quit        close all of it
+stormlight --steam       put it in your Steam library
+stormlight --version     say which version this is
+TEXT
+}
+
+self=$(readlink -f "$0")
+here=$(dirname "$self")
+kind=$(cat "$here/package" 2>/dev/null)
+id=stormlight
+test=
+if [ -e "$here/test-build" ]; then id=stormlight-test; test=-Dstormlight.test=true; fi
+
+main=app.stormlight.desktop.RoomsKt
+how="--open true"
+case "$1" in
+  '') ;;
+  --window) how="--open true --window true" ;;
+  --play) how="--play true" ;;
+  --background) how="--open false" ;;
+  --quit) how="--quit true" ;;
+  --steam) main=app.stormlight.desktop.LinuxSteam ;;
+  --version) cat "$here/version"; exit 0 ;;
+  --help | -h) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+if [ -z "$DISPLAY" ] && [ "$1" != --quit ]; then
+  echo "StormLight needs an X11 desktop, or XWayland on a Wayland one (DISPLAY isn't set)." >&2
+  exit 1
+fi
+
+# Where XDG says things go. A variable that isn't a whole path doesn't count.
+place() { case "$1" in /*) echo "$1/$id" ;; *) echo "$HOME/$2/$id" ;; esac; }
+if [ -n "$STORMLIGHT_DATA" ]; then # (a copy being tested, with settings of its own)
+  data=$STORMLIGHT_DATA cache=$STORMLIGHT_DATA state=$STORMLIGHT_DATA
+else
+  data=$(place "$XDG_CONFIG_HOME" .config)
+  cache=$(place "$XDG_CACHE_HOME" .cache)
+  state=$(place "$XDG_STATE_HOME" .local/state)
+fi
+umask 077 # (nobody else on this PC gets to read what it keeps)
+mkdir -p "$data" "$cache" "$state"
+
+# Steam gives what it starts its own older libraries, which the system's video and graphics don't go with.
+if [ -n "$STEAM_RUNTIME" ] || [ -n "$SteamAppId" ] || [ -n "$SteamGameId" ]; then
+  if [ -n "$SYSTEM_LD_LIBRARY_PATH" ]; then export LD_LIBRARY_PATH="$SYSTEM_LD_LIBRARY_PATH"; else unset LD_LIBRARY_PATH; fi
+  unset LD_PRELOAD
+fi
+
+cd "$here" || exit 1
+# shellcheck disable=SC2086  # ($how and $test are whole words of ours)
+exec "$here/runtime/bin/java" -Xmx128m --enable-native-access=ALL-UNNAMED \
+  "-Dstormlight.exe=$self" "-Dstormlight.package=$kind" $test ${STORMLIGHT_CONTROL:+"-Dstormlight.control=$STORMLIGHT_CONTROL"} \
+  -cp 'lib/*' "$main" $how --data "$data" --cache "$cache" --state "$state" --log "$state/tray-log.txt"

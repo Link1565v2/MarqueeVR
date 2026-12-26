@@ -2,16 +2,11 @@ package app.stormlight.desktop
 
 import app.stormlight.party.Together
 import app.stormlight.party.Voice
-import javax.sound.sampled.AudioFormat
-import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.Mixer
-import javax.sound.sampled.SourceDataLine
-import javax.sound.sampled.TargetDataLine
 import kotlin.concurrent.thread
 
 /**
  * The microphone and the other people's voices, through the devices [DesktopSound] picks (null:
- * Windows' default). A change of device reopens the line.
+ * the system's default). A change of device reopens the line.
  */
 class DesktopVoice(private val together: Together) {
   @Volatile private var listening = false
@@ -24,8 +19,6 @@ class DesktopVoice(private val together: Together) {
     microphoneDevice = microphone
   }
 
-  private fun mixer(name: String?, kind: String): Mixer.Info? =
-      name?.let { AudioSystem.getMixerInfo().find { it.name == name && it.description.endsWith(kind) } }
   private var speaker: Thread? = null
   private var microphone: Thread? = null
 
@@ -46,23 +39,17 @@ class DesktopVoice(private val together: Together) {
   }
 
   private fun playOn(device: String?) {
-    val format = AudioFormat(Voice.RATE.toFloat(), 16, 2, true, false)
-    val info = mixer(device, "Playback")
-    val line =
-        runCatching { (if (info != null) AudioSystem.getSourceDataLine(format, info) else AudioSystem.getSourceDataLine(format)) as SourceDataLine }
-            .getOrNull() ?: return
     val frame = ShortArray(Voice.FRAME * 2)
     val bytes = ByteArray(frame.size * 2)
+    val line = PcSystem.current.voices.speaker(device, Voice.RATE, bytes.size) ?: return
     try {
-      line.open(format, bytes.size * 4)
-      line.start()
       while (listening && device == speakerDevice) {
-        if (!together.speaker(frame)) frame.fill(0)
+        if (!together.speaker(frame) || Silence.on) frame.fill(0)
         for (i in frame.indices) {
           bytes[2 * i] = frame[i].toByte()
           bytes[2 * i + 1] = (frame[i].toInt() shr 8).toByte()
         }
-        line.write(bytes, 0, bytes.size)
+        line.write(bytes)
       }
     } catch (_: Exception) {
     } finally {
@@ -79,20 +66,14 @@ class DesktopVoice(private val together: Together) {
   }
 
   private fun recordOn(device: String?) {
-    val format = AudioFormat(Voice.RATE.toFloat(), 16, 1, true, false)
-    val info = mixer(device, "Capture")
-    val line =
-        runCatching { (if (info != null) AudioSystem.getTargetDataLine(format, info) else AudioSystem.getTargetDataLine(format)) as TargetDataLine }
-            .getOrNull() ?: return
     val bytes = ByteArray(Voice.FRAME * 2)
     val frame = ShortArray(Voice.FRAME)
+    val line = PcSystem.current.voices.microphone(device, Voice.RATE, bytes.size) ?: return
     try {
-      line.open(format, bytes.size * 8)
-      line.start()
       while (talking && device == microphoneDevice) {
         var got = 0
         while (got < bytes.size && talking && device == microphoneDevice) {
-          val n = line.read(bytes, got, bytes.size - got)
+          val n = line.read(bytes, got)
           if (n <= 0) return
           got += n
         }

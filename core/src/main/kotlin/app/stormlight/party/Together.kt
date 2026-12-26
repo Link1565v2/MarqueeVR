@@ -24,6 +24,7 @@ import kotlin.math.abs
 import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.exp
+import kotlin.math.min
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -949,7 +950,7 @@ class Together(
       writeByte(settings.environment.ordinal)
       writeShort(CinemaLayout.chair(settings))
       writeBoolean(settings.snacks)
-      v3(near ?: SEATED_HEAD)
+      v3(near ?: V3(0f, CinemaLayout.eyeHeight(settings) - 0.05f, 0.05f))
       v3(if (near != null) local(head.forward, facing) else V3(0f, 0f, 1f))
       v3(if (near != null) local(head.up, facing) else V3(0f, 1f, 0f))
       val tracked = hands.map { local(it.at - origin, facing) to it.holding }.filter { it.first.length() < 2.5f }.take(2)
@@ -1024,6 +1025,11 @@ class Together(
       // The body hangs below the head and turns with it, without leaning.
       val flat = V3(forward.x, 0f, forward.z).normalized()
       out += Figure("body$colour", AvatarModels.body(colour), head + V3(0f, -0.2f, 0f) - flat * 0.06f, yaw, 0f)
+      // Where everyone stands they have legs too, with their feet on the floor (or through it, crouching).
+      if (Venue.of(settings.environment)?.standing == true) {
+        val hips = min(head.y - AvatarModels.HIPS, origin.y + AvatarModels.LEGS)
+        out += Figure("legs", AvatarModels.legs, V3(head.x, hips, head.z) - flat * 0.06f, yaw, 0f)
+      }
       for ((i, hand) in drawn.hands.withIndex()) {
         hand ?: continue
         val at = origin + CinemaLayout.turn(hand, facing, 0f)
@@ -1099,7 +1105,6 @@ class Together(
     private const val OLD_HOST =
         "The host's StormLight is older than this one and can't check your own Plex server safely. Ask them to update."
     private const val DEGREES = PI.toFloat() / 180
-    private val SEATED_HEAD = V3(0f, 1.15f, 0.05f)
 
     private fun java.io.DataOutputStream.v3(v: V3) {
       writeFloat(v.x)

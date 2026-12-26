@@ -32,11 +32,16 @@ import kotlin.system.exitProcess
 fun main(args: Array<String>) {
   val options = Options(args)
   if (options.play) exitProcess(Tray.play(options))
+  if (options.quit) {
+    Tray.ask("quit")
+    exitProcess(0)
+  }
   options.useLog()
+  PcSystem.current.prepare(options)
   // One tray at a time: a second start asks the first to open the cinema, and leaves.
   val lock = RandomAccessFile(File(options.data.apply { mkdirs() }, "rooms.lock"), "rw").channel.tryLock()
   if (lock == null) {
-    if (options.open) Tray.ask("open")
+    if (options.open) Tray.ask(if (options.window) "window" else "open")
     exitProcess(0)
   }
   Tray(options).run()
@@ -56,16 +61,10 @@ private class Tray(private val options: Options) {
    * headset, which would start SteamVR on a PC that has it. Kept in a file of the tray's own: the
    * cinema writes its settings file whole and would undo a change made beside it.
    */
-  private val trayFile = File(options.data, "tray.properties")
-  private var useHeadset: Boolean
-    get() = java.util.Properties().apply { runCatching { trayFile.inputStream().use(::load) } }.getProperty("vr") != "off"
-    set(on) {
-      runCatching {
-        val properties = java.util.Properties().apply { runCatching { trayFile.inputStream().use(::load) } }
-        properties.setProperty("vr", if (on) "on" else "off")
-        trayFile.outputStream().use { properties.store(it, "StormLight tray") }
-      }
-    }
+  private var useHeadset: Boolean by HeadsetSwitch(options.data)
+
+  /** The icon by the clock shows. Some Linux desktops (GNOME, as it comes) have no place for one. */
+  private var shows = false
 
   fun run() {
     if (SystemTray.isSupported()) {
@@ -80,7 +79,7 @@ private class Tray(private val options: Options) {
       menu.add(CheckboxMenuItem("Use a VR headset", useHeadset).apply {
         addItemListener { useHeadset = state }
       })
-      menu.add(CheckboxMenuItem("Start with Windows", Startup.on).apply { addItemListener { Startup.set(state) } })
+      menu.add(CheckboxMenuItem(PcSystem.current.startupLabel, PcSystem.current.startup.on).apply { addItemListener { PcSystem.current.startup.set(state) } })
       menu.add(MenuItem("Quit ${TestBuild.appName}").apply { addActionListener { quit() } })
       val traySize = SystemTray.getSystemTray().trayIconSize.width
       icon = TrayIcon(Brand.icon(traySize) ?: drawIcon(), TestBuild.appName, menu).apply {
@@ -88,12 +87,13 @@ private class Tray(private val options: Options) {
         addActionListener { open() } // A double-click on the icon.
       }
       SystemTray.getSystemTray().add(icon)
+      shows = true
     }
     listen()
-    if (options.open) open()
+    if (options.window) openCinema(headset = false) else if (options.open) open()
     while (true) {
       // The Plex server is whatever the cinema last connected to.
-      val settings = runCatching { FileStore(options.data) }.getOrNull()
+      val settings = runCatching { FileStore(options) }.getOrNull()
       machine = runCatching { settings?.get(Together.KEY_SERVER) }.getOrNull()
       announceKey = runCatching { settings?.get(Together.KEY_ACCOUNT) }.getOrNull()?.let(RoomAnnounce::key)
       // The rooms' port is the real StormLight's, whichever of the two starts first.
@@ -114,6 +114,8 @@ private class Tray(private val options: Options) {
             else -> forwarder?.passingTo?.let { "Rooms: passing friends on to $it" } ?: "Rooms: nobody is hosting"
           })
       Thread.sleep(2_000)
+      // With no icon to quit from, this ends with the cinema, unless it was started to stay (at sign-in).
+      if (!shows && options.open && opened && cinema?.isAlive != true) quit()
     }
   }
 
@@ -134,6 +136,8 @@ private class Tray(private val options: Options) {
               it.soTimeout = 2_000
               when (it.getInputStream().bufferedReader().readLine()) {
                 "open" -> open()
+                "window" -> openCinema(headset = false)
+                "quit" -> quit()
                 "play" -> {
                   // Started as a game: with the headset, and answered once the cinema closes.
                   val playing = openCinema(headset = true)
@@ -177,18 +181,23 @@ private class Tray(private val options: Options) {
             // Where StormLight.exe is: for updating, and for putting it back in Steam.
             System.getProperty("stormlight.exe")?.let { "-Dstormlight.exe=$it" },
             "-Dstormlight.test=${TestBuild.on}",
+            System.getProperty("stormlight.package")?.let { "-Dstormlight.package=$it" },
             "-cp", "lib${File.separator}*", "app.stormlight.desktop.MainKt",
-            "--tray", "true", "--vr", if (headset) "on" else "off", "--data", options.data.path, "--log", File(options.data, "log.txt").path,
-        ) + (options.account?.let { listOf("--account", it) } ?: emptyList())
+            "--tray", "true", "--vr", if (headset) "on" else "off", "--data", options.data.path, "--log", File(options.state, "log.txt").path,
+        ) + folders(options) + (options.account?.let { listOf("--account", it) } ?: emptyList())
     cinema =
         try {
-          ProcessBuilder(command).directory(File(System.getProperty("user.dir"))).start()
+          launch(command)
         } catch (e: IOException) {
           icon?.displayMessage(TestBuild.appName, "The cinema couldn't start: ${e.message}", TrayIcon.MessageType.ERROR)
           null
         }
+    opened = true
     return cinema
   }
+
+  /** The cinema has been opened since this started. */
+  @Volatile private var opened = false
 
   private var shown = ""
 
@@ -225,6 +234,17 @@ private class Tray(private val options: Options) {
   }
 
   companion object {
+    /** Another part of StormLight, on its own. What it prints goes to its log; the rest nobody reads. */
+    private fun launch(command: List<String>): Process =
+        ProcessBuilder(command)
+            .directory(File(System.getProperty("user.dir")))
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+
+    /** For the parts this starts: the same folders, and what kind of copy this is. */
+    private fun folders(options: Options) = listOf("--cache", options.cache.path, "--state", options.state.path)
+
     /** Where the tray hears a second start, on this PC only. Tests use another. */
     val CONTROL_PORT: Int = Integer.getInteger("stormlight.control", if (TestBuild.on) 8794 else 8793)
 
@@ -261,11 +281,12 @@ private class Tray(private val options: Options) {
               javaw.path, "-Xmx128m", "--enable-native-access=ALL-UNNAMED",
               System.getProperty("stormlight.exe")?.let { "-Dstormlight.exe=$it" },
               "-Dstormlight.test=${TestBuild.on}",
+            System.getProperty("stormlight.package")?.let { "-Dstormlight.package=$it" },
               System.getProperty("stormlight.control")?.let { "-Dstormlight.control=$it" },
               "-cp", "lib${File.separator}*", "app.stormlight.desktop.RoomsKt",
-              "--open", "false", "--data", options.data.path, "--log", File(options.data, "tray-log.txt").path,
-          ) + (options.account?.let { listOf("--account", it) } ?: emptyList())
-      runCatching { ProcessBuilder(command).directory(File(System.getProperty("user.dir"))).start() }
+              "--open", "false", "--data", options.data.path, "--log", File(options.state, "tray-log.txt").path,
+          ) + folders(options) + (options.account?.let { listOf("--account", it) } ?: emptyList())
+      runCatching { launch(command) }
           .onFailure { return false }
       repeat(60) {
         Thread.sleep(250)
@@ -290,33 +311,6 @@ private class Tray(private val options: Options) {
   }
 }
 
-/** Windows' own "start when I sign in" list, for this user: the Run key in the registry. */
-private object Startup {
-  private const val KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
-  private val NAME = TestBuild.appName
-
-  /** StormLight.exe, which says where it is when it starts the tray. */
-  private val exe: String? = System.getProperty("stormlight.exe")
-
-  val on: Boolean
-    get() = runCatching { reg("query", KEY, "/v", NAME) == 0 }.getOrDefault(false)
-
-  fun set(on: Boolean) {
-    if (on) {
-      val exe = exe ?: return
-      reg("add", KEY, "/v", NAME, "/t", "REG_SZ", "/d", "\"$exe\" --background", "/f")
-    } else {
-      reg("delete", KEY, "/v", NAME, "/f")
-    }
-  }
-
-  private fun reg(vararg args: String): Int =
-      ProcessBuilder(listOf("reg.exe") + args).redirectErrorStream(true).start().run {
-        inputStream.readBytes()
-        waitFor()
-      }
-}
-
 /** StormLight as a game in Steam's library, as the setup adds it. */
 private object SteamGame {
   private val TITLE = TestBuild.appName
@@ -324,8 +318,8 @@ private object SteamGame {
   /** Asks Steam to start the game, if it's in the library and Steam is running. */
   fun launch(): Boolean {
     val exe = System.getProperty("stormlight.exe") ?: return false
-    if (!steamRunning()) return false
-    val steam = steamFolder() ?: return false
+    if (!PcSystem.current.isRunning("steam")) return false
+    val steam = PcSystem.current.steam.folder() ?: return false
     val inLibrary =
         File(steam, "userdata").listFiles().orEmpty().any { account ->
           val file = File(account, "config/shortcuts.vdf")
@@ -336,21 +330,8 @@ private object SteamGame {
     val crc = java.util.zip.CRC32().apply { update("\"$exe\"$TITLE".toByteArray(Charsets.UTF_8)) }.value
     val app = crc or 0x80000000L
     val game = java.lang.Long.toUnsignedString((app shl 32) or 0x02000000L)
-    return runCatching { ProcessBuilder("cmd", "/c", "start", "", "steam://rungameid/$game").start() }.isSuccess
+    return PcSystem.current.steam.open("steam://rungameid/$game")
   }
-
-  private fun steamRunning(): Boolean =
-      ProcessHandle.allProcesses().anyMatch { it.info().command().orElse("").endsWith("\\steam.exe", ignoreCase = true) }
-
-  private fun steamFolder(): File? =
-      runCatching {
-            val output =
-                ProcessBuilder("reg.exe", "query", "HKCU\\Software\\Valve\\Steam", "/v", "SteamPath")
-                    .redirectErrorStream(true).start().inputStream.bufferedReader().readText()
-            output.lineSequence().firstOrNull { "SteamPath" in it }?.substringAfter("REG_SZ")?.trim()?.let(::File)
-          }
-          .getOrNull()
-          ?.takeIf { it.isDirectory }
 }
 
 /** "Add to Steam again" in Settings: StormLight.exe redoes what the setup did, with its artwork. */
@@ -358,13 +339,33 @@ internal object SteamAgain {
   /** Null where there is nothing to offer: not started from StormLight.exe, or no Steam on this PC. */
   val action: (() -> Boolean)? by lazy {
     val exe = System.getProperty("stormlight.exe")?.let(::File)?.takeIf { it.isFile }
-    val steam =
-        runCatching {
-              ProcessBuilder("reg.exe", "query", "HKCU\\Software\\Valve\\Steam", "/v", "SteamPath")
-                  .redirectErrorStream(true).start().run { inputStream.readBytes(); waitFor() == 0 }
-            }
-            .getOrDefault(false)
+    val steam = PcSystem.current.steam.folder() != null
     if (exe == null || !steam) null
     else ({ runCatching { ProcessBuilder(exe.path, "--steam").directory(exe.parentFile).start() }.isSuccess })
   }
+}
+
+/**
+ * Off to watch on the monitor with the mouse and keyboard. Kept in a file of the tray's own (see [Tray]), read afresh
+ * each time: on Linux the cinema's Settings has the same switch.
+ */
+internal class HeadsetSwitch(data: File) {
+  private val file = File(data, "tray.properties")
+
+  operator fun getValue(of: Any?, property: kotlin.reflect.KProperty<*>) = on
+
+  operator fun setValue(of: Any?, property: kotlin.reflect.KProperty<*>, value: Boolean) {
+    on = value
+  }
+
+  var on: Boolean
+    get() = read().getProperty("vr") != "off"
+    set(on) {
+      runCatching {
+        val properties = read().apply { setProperty("vr", if (on) "on" else "off") }
+        file.outputStream().use { properties.store(it, "StormLight tray") }
+      }
+    }
+
+  private fun read() = java.util.Properties().apply { runCatching { file.inputStream().use(::load) } }
 }

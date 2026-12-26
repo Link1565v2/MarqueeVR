@@ -353,7 +353,7 @@ class CoreTest {
       for (seat in Seat.entries) for (aspect in listOf(1.33f, 1.78f, 2.39f)) {
         val settings = CinemaSettings(place, seat)
         val (x, y, z) = CinemaLayout.seat(settings)
-        val eye = V3(x, y + 1.12f, z)
+        val eye = V3(x, y + CinemaLayout.eyeHeight(settings) - 0.08f, z)
         val screen = CinemaLayout.screen(settings, aspect)
         val fitted = surround(place, screen, lit.getValue(place))
         for (u in listOf(0.01f, 0.25f, 0.5f, 0.75f, 0.99f)) for (v in listOf(0.01f, 0.5f, 0.99f)) {
@@ -413,7 +413,7 @@ class CoreTest {
     for (place in cinemas) for (seat in Seat.entries) {
       val settings = CinemaSettings(place, seat)
       val (x, y, z) = CinemaLayout.seat(settings)
-      val eye = V3(x, y + 1.2f, z)
+      val eye = V3(x, y + CinemaLayout.eyeHeight(settings), z)
       for (u in listOf(-1f, -0.5f, 0f, 0.5f, 1f)) for (v in listOf(-1f, 0f, 1f)) {
         val menu = V3(u * 0.975f, CinemaLayout.menuHeight(settings) + v * 0.61f, 1.75f)
         val controls = V3(u * 0.4f, -0.36f + v * 0.23f, 0.66f + v * 0.093f)
@@ -436,7 +436,7 @@ class CoreTest {
         val floor = CinemaLayout.floor(settings)
         // Only the car the viewer sits in is open.
         val scene = if (place == Environment.DriveIn) scenery(place, chair)!!.mesh else scenes.getValue(place)
-        val eye = floor + V3(0f, 1.2f, 0f)
+        val eye = floor + V3(0f, CinemaLayout.eyeHeight(settings), 0f)
         for (u in listOf(-1f, 0f, 1f)) for (v in listOf(-1f, 0f, 1f)) {
           val menu = V3(u * 0.975f, CinemaLayout.menuHeight(settings) + v * 0.61f, 1.75f)
           val controls = V3(u * 0.4f, -0.36f + v * 0.23f, 0.66f + v * 0.093f)
@@ -493,7 +493,7 @@ class CoreTest {
 
   @Test
   fun aTomatoThrownAtTheScreenSplatsInFrontOfIt() {
-    for (place in listOf(Environment.Theatre, Environment.Lounge, Environment.Giant)) {
+    for (place in listOf(Environment.Theatre, Environment.Lounge, Environment.Giant, Environment.Rooftop)) {
       val (snacks, settings) = snacksIn(place)
       val bowl = snacks.tray!!.first.at + V3(0f, 0.08f, 0f)
       val screen = snacks.screen!!

@@ -55,7 +55,7 @@ object Chromium {
         builder.cefSettings.locale = "en-US" // (the only language packed: see packageApp)
         builder.cefSettings.log_severity = org.cef.CefSettings.LogSeverity.LOGSEVERITY_DISABLE
         // The page only draws: the song itself is played by StormLight's own player, so the page is silent.
-        builder.addJcefArgs("--mute-audio", "--autoplay-policy=no-user-gesture-required", "--disable-features=Translate")
+        builder.addJcefArgs("--mute-audio", "--autoplay-policy=no-user-gesture-required", "--disable-features=Translate", *PcSystem.current.chromiumSwitches.toTypedArray())
         builder.setAppHandler(object : MavenCefAppHandlerAdapter() {})
         builder.build().also { app = it }
       }
