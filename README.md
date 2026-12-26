@@ -2,11 +2,11 @@
 
 # StormLight
 
-Watch your Plex library in a virtual cinema: on a VR headset, or on an ordinary PC with a mouse and keyboard. There's an
+Watch your Plex library in a virtual cinema: on a VR headset, or on an ordinary Windows or Linux PC with a mouse and keyboard. There's an
 Android phone and tablet app too, without the cinema.
 
-StormLight is free and unofficial. It is not affiliated with Plex. You need a Plex account and a Plex server to watch from,
-your own or one a friend shares with you.
+StormLight is free and unofficial. It is not affiliated with Plex. To watch from Plex you need a Plex account and a
+Plex server, your own or one a friend shares with you. It also plays your own files, with no Plex at all.
 
 <p align="center"><img src="docs/images/cinema.jpg" alt="A film playing in StormLight's Classic cinema, seen from a middle row" width="800"></p>
 
@@ -18,6 +18,7 @@ your own or one a friend shares with you.
 | You have | Pick the file starting with |
 | --- | --- |
 | A Windows PC, with or without a VR headset | `StormLight-Setup` |
+| A Linux PC (early version) | `StormLight-Linux`: the `.deb` for Debian, Ubuntu or Mint, the `.pkg.tar.zst` for Arch or Manjaro, the `.tar.gz` for others |
 | A Meta Quest | `StormLight-Quest` |
 | Another standalone headset, such as Pico or Android XR (early version) | `StormLight-OpenXR` |
 | An Android phone or tablet, Android 10 or newer (early version) | `StormLight-Phone` |
@@ -34,6 +35,14 @@ your own or one a friend shares with you.
 No headset? Click to choose things, and hold the right mouse button and drag to look around. **F1** shows all the keys.
 
 More help: [PC setup and VR headsets](docs/GUIDE.md#install-on-pc).
+
+### Linux PC
+
+This version is early: it has been tested on Debian 13, only briefly on Arch, and never with a real headset.
+
+1. Open the file you downloaded with your system's software installer, or follow the
+   [commands for your system](docs/GUIDE.md#install-on-linux).
+2. Open **StormLight** from your applications menu, then [sign in to Plex](#sign-in-to-plex).
 
 ### Meta Quest
 
@@ -78,6 +87,9 @@ More help: [phones and tablets](docs/GUIDE.md#phones-and-tablets-early).
 - **Watch together:** up to seven friends join you, see and hear each other, and the film stays in step for everyone.
 - **Throw tomatoes and popcorn** at the screen, or at your friends.
 - **Watch 3D, 180° and 360° videos.**
+- **Play your own files:** videos and photos from this device, a network share, FTP or DLNA. [How](docs/GUIDE.md#play-your-own-files).
+- **Look at photos,** as a slideshow on the big screen.
+- **Update from the menu:** StormLight tells you when there is a new version.
 - **Pick up where you left off,** with subtitles, audio tracks, and skip intro and credits.
 - **Play music from [StormAmp](docs/GUIDE.md#what-it-does),** if you use it, with its visuals on the big screen.
 
