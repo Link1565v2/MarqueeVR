@@ -239,6 +239,84 @@ class StormAmpLinkTest {
     a.stop(0)
   }
 
+  /** Picking a managed user signs StormAmp in as them, with their token, and signs the last person out. */
+  @Test
+  fun followsWhoeverIsWatching() = runBlocking {
+    val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
+    val out = java.util.concurrent.CopyOnWriteArrayList<String>()
+    val order = java.util.concurrent.CopyOnWriteArrayList<String>()
+    val server =
+        HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+          fun reply(ex: com.sun.net.httpserver.HttpExchange, status: Int, text: String) {
+            ex.sendResponseHeaders(status, text.length.toLong())
+            ex.responseBody.use { it.write(text.toByteArray()) }
+          }
+          createContext("/api/find") { reply(it, 200, """{"app":"StormAmp","web":null}""") }
+          createContext("/api/stormlight/signin") { ex ->
+            val token = Regex("\"token\":\"([^\"]+)").find(ex.requestBody.readBytes().decodeToString())!!.groupValues[1]
+            sent += token
+            order += "in $token"
+            if (token == "robin-token") reply(ex, 403, """{"error":"No music for Robin"}""")
+            else reply(ex, 200, """{"cookie":"ppe_session=$token-cookie; Path=/"}""")
+          }
+          createContext("/api/session") { reply(it, 200, """{"loggedIn":true,"plex":{"id":"plexA"}}""") }
+          createContext("/api/logout") { ex ->
+            Thread.sleep(300) // Slow, as the next sign-in has to wait for it.
+            out += ex.requestHeaders.getFirst("Cookie")
+            order += "out"
+            reply(ex, 200, "{}")
+          }
+          executor = java.util.concurrent.Executors.newCachedThreadPool { Thread(it).apply { isDaemon = true } }
+          start()
+        }
+    val store = MemoryStore()
+    var token: String? = "main-token"
+    var name = "Sam"
+    val link = StormAmpLink(this, store, { token }, { name }, { "plexA" }, "StormLight on PC")
+    suspend fun become(next: String, called: String) {
+      link.personLeaves()
+      assertNull("the last person's music never opens for the next", link.api())
+      token = next
+      name = called
+      link.follow(linked = true)
+    }
+    link.typeAndAsk(server.url())
+    link.connect()
+    link.connected(server.url())
+
+    become("bob-token", "Bob")
+    link.connected(server.url())
+    assertEquals(listOf("main-token", "bob-token"), sent.toList())
+    assertEquals("ppe_session=bob-token-cookie", link.api()?.headers?.get("Cookie"))
+    withTimeout(5000) { while (out.isEmpty()) kotlinx.coroutines.delay(20) }
+    assertEquals(listOf("ppe_session=main-token-cookie"), out.toList())
+    assertEquals("signed out before the next one signs in", listOf("in main-token", "out", "in bob-token"), order.toList())
+
+    // One without the music is told so, and isn't left on anybody else's.
+    become("robin-token", "Robin")
+    val said = withTimeout(5000) { link.state.first { it.step == StormAmpState.Step.Asking } }
+    assertEquals("No music for Robin", said.error)
+    assertEquals("Robin", said.account)
+    assertNull(link.api())
+
+    // Back to the main user, still without being asked.
+    become("main-token", "Sam")
+    link.connected(server.url())
+    assertEquals("ppe_session=main-token-cookie", link.api()?.headers?.get("Cookie"))
+
+    // While nobody is chosen nothing is sent, and after signing out of Plex it asks again.
+    link.personLeaves()
+    token = null
+    link.follow(linked = true)
+    link.follow(linked = false)
+    token = "main-token"
+    link.follow(linked = true)
+    assertNull(link.state.value.following)
+    assertNull(store.get("stormamp_approved"))
+    assertEquals(4, sent.size)
+    server.stop(0)
+  }
+
   /** Against StormAmp's own server, when one is given (STORMAMP_URL: a test copy with stand-ins for Plex). */
   @Test
   fun signsInToARealStormAmp() = runBlocking {

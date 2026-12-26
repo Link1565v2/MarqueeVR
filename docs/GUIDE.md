@@ -12,7 +12,7 @@ New here? The [front page](../README.md) has the short version and how to get st
 - PC extras: [without a headset](#without-a-headset), [Steam and Virtual Desktop](#from-steam-or-virtual-desktop),
   [passthrough on Index](#passthrough-on-index)
 - Using it: [controls](#controls), [your own files](#play-your-own-files), [photos](#photos),
-  [history and incognito](#history-and-incognito), [3D and VR file names](#3d-and-vr-file-names), [limits](#limits)
+  [more than one person](#more-than-one-person), [history and incognito](#history-and-incognito), [3D and VR file names](#3d-and-vr-file-names), [limits](#limits)
 - [Watch together](#watch-together): [hosting](#hosting), [inviting friends](#inviting-friends),
   [rooms from your other devices](#rooms-from-your-other-devices), [nginx and Cloudflare](#nginx-and-cloudflare), [talking](#talking)
 - [Build it yourself](#build-it-yourself)
@@ -36,6 +36,7 @@ StormLight is free software under the [AGPL-3.0](../LICENSE): if you run a chang
 ## What it does
 
 - Sign in with a code at plex.tv/link, then browse, search, resume and mark as watched.
+- Watch as anyone in your Plex Home, managed users included. See [More than one person](#more-than-one-person).
 - Eight cinemas. Sit in any seat, or any car at the drive-in, by pointing at it:
   - **Classic**: a modern hall with padded walls and soft lighting.
   - **Palace**: a gilded 1920s picture house with balconies and a chandelier.
@@ -77,12 +78,12 @@ StormLight is free software under the [AGPL-3.0](../LICENSE): if you run a chang
 1. Turn on developer mode for the headset in the Meta Horizon phone app.
 2. Install [SideQuest](https://sidequestvr.com/setup-howto) on your computer and connect the headset by USB. Put the
    headset on and allow USB debugging.
-3. In SideQuest, choose **Install APK file from folder** and pick `StormLight-Quest-0.3.0.apk`.
+3. In SideQuest, choose **Install APK file from folder** and pick `StormLight-Quest-0.4.0.apk`.
 4. On the headset, open the app library, filter by **Unknown sources**, and start **StormLight**.
 
 ### Other standalone headsets (early)
 
-`StormLight-OpenXR-0.3.0.apk` is a second Android version that uses standard OpenXR instead of Meta's SDK, so it can run
+`StormLight-OpenXR-0.4.0.apk` is a second Android version that uses standard OpenXR instead of Meta's SDK, so it can run
 on other standalone headsets with an OpenXR runtime, such as Pico or Android XR headsets. It draws the same cinemas as
 the PC version and installs beside the Meta version as **StormLight (OpenXR)**. It's early: it plays films on a Quest 2 at full frame
 rate, but hasn't been tried on another headset. On a Quest, use the Meta version. Bare hands work where the headset
@@ -94,7 +95,7 @@ ones do. The PC version does the same with SteamVR, which knows the Index, Vive,
 
 ### Phones and tablets (early)
 
-`StormLight-Phone-0.3.0.apk` is for someone with no headset and no PC: an Android phone or tablet (Android 10 or newer).
+`StormLight-Phone-0.4.0.apk` is for someone with no headset and no PC: an Android phone or tablet (Android 10 or newer).
 It installs as **StormLight**, beside the headset versions. There is no cinema in it: the menus are the same ones, laid out
 for a small screen, and a film fills the screen, turned sideways. Tap the film to show or hide the player bar, which has
 seeking, skipping, quality, and the audio and subtitle choices; the back button stops the film. Sign in with the code
@@ -133,7 +134,7 @@ copy and its settings over by itself.
 
 ## Install on PC
 
-1. Run `StormLight-Setup-0.3.0.exe`. It installs for your Windows user only (no administrator needed), into
+1. Run `StormLight-Setup-0.4.0.exe`. It installs for your Windows user only (no administrator needed), into
    `%LOCALAPPDATA%\Programs\StormLight` unless you choose somewhere else. Windows may say it "protected your PC"
    because the setup isn't signed: choose **More info**, then **Run anyway**.
 2. For the Index, start SteamVR and make it the active OpenXR runtime (SteamVR settings > OpenXR).
@@ -192,7 +193,7 @@ headset, with F or in Settings, brings the picture out to the monitor.
 The microphone and speakers are Windows' default ones.
 
 To remove it, use **Installed apps** in Windows Settings. Your Plex sign-in and settings stay in
-`%APPDATA%\StormLight` in case you install it again. `StormLight-PC-0.3.0.zip` is the same app without an installer:
+`%APPDATA%\StormLight` in case you install it again. `StormLight-PC-0.4.0.zip` is the same app without an installer:
 unzip it and run `StormLight.exe`.
 
 ### From Steam or Virtual Desktop
@@ -360,6 +361,28 @@ Photos show on the cinema screen, from a Plex photo library or from [Files](#pla
 - 3D, 180° and 360° photos are recognised by [the same names](#3d-and-vr-file-names) as films, or choose under **Picture**.
 - Posters and other artwork kept beside films (`poster.jpg`, `Film-fanart.jpg`) are left out of Files.
 - In a [room](#watch-together), photos show only for you.
+
+## More than one person
+
+The code at plex.tv/link signs StormLight in as the account that typed it. If that account has a **Plex Home** with more
+than one person, StormLight then asks **Who's watching?** Pick yourself, or a managed user such as a child, and enter their PIN
+if they have one: point at the keys, tap them, or type it on a PC.
+
+- **To switch later:** **Settings › Switch user**, which also says who is watching now.
+- **Always use this user** or **Always ask**, on that page and in **Settings**, is what happens the next times StormLight opens on
+  that device: it carries on as the same person, without their PIN, or asks who's watching each time.
+- Each person has their own libraries, age limits, Continue Watching and history, as Plex keeps them. Hidden libraries,
+  incognito, saved file servers, places in their own files and friends' houses are kept apart on the device too.
+- Switching closes the film or song, and leaves the room you are in.
+- **StormAmp follows you.** Each StormAmp you have connected on this device signs out the last person and signs in as the one
+  you pick, without asking again. For a managed user, share the music library with them in Plex first; without it, StormAmp says
+  so on its page.
+- A managed user can host a room and join one, and sees only what they are allowed. Plex doesn't let them see who the library
+  is shared with, so they share the room's code instead of sending invites.
+
+**Set a PIN on your own account** (Plex settings, under **Users & Sharing**) if a child uses the device. Without one, anybody can
+switch to you. [Files](#play-your-own-files) isn't part of Plex, so Plex's limits don't cover what is stored on the
+device itself.
 
 ## History and incognito
 
@@ -546,6 +569,7 @@ Don't publish these: they're for your own devices.
 
 To test without a Plex account, run `python tools/fake_plex.py <folder for test films> 8799` (needs ffmpeg) and start
 the PC app with `--account http://127.0.0.1:8799/api/v2 --data <settings folder>`. A test like this makes no sound; add `--sound on` to hear it.
+Add `--home` after the port for a Plex Home of three people, one restricted and two with PINs (they are at the top of the file).
 
 ### The artwork
 
@@ -564,7 +588,7 @@ start the PC app with `--updates http://127.0.0.1:8798`.
 ### The Windows setup
 
 After `.\gradlew :desktop:packageApp`, run `desktop\installer\make-setup.ps1`. It builds `StormLight.exe` and
-`dist\StormLight-Setup-0.3.0.exe` with the C# compiler that comes with Windows, so nothing else is needed.
+`dist\StormLight-Setup-0.4.0.exe` with the C# compiler that comes with Windows, so nothing else is needed.
 
 ### The Linux packages
 

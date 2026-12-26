@@ -1,6 +1,11 @@
 """A stand-in for plex.tv and a Plex server, for testing without a real account.
 
-Usage: python fake_plex.py <work folder> [port]
+Usage: python fake_plex.py <work folder> [port] [--home]
+
+With --home the account has a Plex Home of three, each with their own libraries, progress and tokens:
+Tester (the account itself, PIN 1234: everything), Alex (PIN 4321: TV Shows only) and Robin (a restricted
+managed user with no PIN: a few films only). As with the real ones, a person's own token is good at plex.tv
+and another one at the server, and neither is good at the other place.
 
 Needs ffmpeg. Test films are generated into the work folder on first run. Every request is logged,
 and requests that should carry a token but don't are refused, just like the real thing.
@@ -18,11 +23,40 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-WORK = pathlib.Path(sys.argv[1]).resolve()
-PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8799
+HOME = "--home" in sys.argv
+ARGS = [a for a in sys.argv[1:] if a != "--home"]
+WORK = pathlib.Path(ARGS[0]).resolve()
+PORT = int(ARGS[1]) if len(ARGS) > 1 else 8799
 TOKEN, SERVER_ID, SECONDS = "test-token", "fake-server", 90
 pin_polls = 0
-progress, watched, selected = {}, set(), {}
+selected = {}
+
+
+class Person:
+    """Someone in the Plex Home. [libraries] and [films] are what they may see; None is everything."""
+
+    def __init__(self, id, name, pin=None, restricted=False, libraries=None, films=None):
+        self.id, self.name, self.pin, self.restricted, self.libraries, self.films = id, name, pin, restricted, libraries, films
+        self.uuid = f"{name.lower()}-uuid"
+        main = id == 1
+        self.account_token = TOKEN if main else f"{name.lower()}-account-token"
+        self.server_token = TOKEN if main else f"{name.lower()}-server-token"
+        self.progress, self.watched = {}, set()
+
+    def may_see(self, key):
+        number = int(key)
+        library = "2" if number in (800, 801) or 900 < number < 910 else "3" if number in (700, 750) or number > 9000 else "1"
+        return (self.libraries is None or library in self.libraries) and (self.films is None or library != "1" or number in self.films)
+
+    def listed(self):
+        return {"id": self.id, "uuid": self.uuid, "title": self.name, "username": None if self.restricted else self.name,
+                "friendlyName": None, "thumb": f"http://localhost:{PORT}/users/{self.uuid}/avatar", "restricted": self.restricted,
+                "admin": self.id == 1, "guest": False, "protected": self.pin is not None}
+
+
+MAIN = Person(1, "Tester", pin="1234" if HOME else None)
+PEOPLE = [MAIN] + ([Person(2, "Alex", pin="4321", libraries={"2"}),
+                    Person(3, "Robin", restricted=True, libraries={"1"}, films={1, 2, *range(10, 16)})] if HOME else [])
 
 SUBTITLES = "".join(
     f"{i + 1}\n00:{i * 5 // 60:02}:{i * 5 % 60:02},000 --> 00:{(i * 5 + 4) // 60:02}:{(i * 5 + 4) % 60:02},000\n"
@@ -85,7 +119,7 @@ def streams(key, kind):
     return result
 
 
-def item(key, title, kind=None, **extra):
+def item(who, key, title, kind=None, **extra):
     out = {"ratingKey": key, "type": "movie", "title": title, "year": 2000 + int(key) % 25,
            "summary": f"{title} is a generated test film used to check the app.", "contentRating": "PG",
            "rating": 7.5, "duration": SECONDS * 1000, "thumb": f"/thumb/{key}", "art": f"/art/{key}", **extra}
@@ -96,26 +130,26 @@ def item(key, title, kind=None, **extra):
                          "videoResolution": "720",
                          "Part": [{"id": int(key), "key": f"/library/parts/{key}/1/{name}", "file": f"/films/{label}",
                                    "container": name[-3:], "Stream": streams(key, kind)}]}]
-    if key in progress:
-        out["viewOffset"] = progress[key]
-    if key in watched:
+    if key in who.progress:
+        out["viewOffset"] = who.progress[key]
+    if key in who.watched:
         out["viewCount"] = 1
     return out
 
 
-def catalogue():
-    films = [item("1", "Direct Play", "direct", Marker=[{"type": "intro", "startTimeOffset": 0, "endTimeOffset": 20000}]),
-             item("2", "Dolby Sound", "dolby"), item("3", "Side By Side", "sbs")]
-    return films + [item(str(i), f"Library Film {i}", "direct" if i < 100 else "wide") for i in range(10, 160)]
+def catalogue(who):
+    films = [item(who, "1", "Direct Play", "direct", Marker=[{"type": "intro", "startTimeOffset": 0, "endTimeOffset": 20000}]),
+             item(who, "2", "Dolby Sound", "dolby"), item(who, "3", "Side By Side", "sbs")]
+    return films + [item(who, str(i), f"Library Film {i}", "direct" if i < 100 else "wide") for i in range(10, 160)]
 
 
-def episode(n):
-    return item(f"90{n}", f"Episode {n}", "direct", type="episode", index=n, parentIndex=1, grandparentTitle="Test Show",
+def episode(who, n):
+    return item(who, f"90{n}", f"Episode {n}", "direct", type="episode", index=n, parentIndex=1, grandparentTitle="Test Show",
                 parentRatingKey="801", grandparentRatingKey="800")
 
 
-SHOW = item("800", "Test Show", type="show", leafCount=3, viewedLeafCount=0)
-PHONE = item("700", "Phone Video", "phone", type="clip", librarySectionID=3)
+SHOW = item(MAIN, "800", "Test Show", type="show", leafCount=3, viewedLeafCount=0)
+PHONE = item(MAIN, "700", "Phone Video", "phone", type="clip", librarySectionID=3)
 ALBUM = {"ratingKey": "750", "key": "/library/metadata/750/children", "type": "photo", "title": "Holiday", "composite": "/thumb/750", "librarySectionID": 3}
 
 
@@ -128,7 +162,7 @@ def photo(n):
 
 
 PHOTOS = [photo(n) for n in range(1, 151)]
-SEASON = item("801", "Season 1", type="season", index=1, parentTitle="Test Show", leafCount=3)
+SEASON = item(MAIN, "801", "Season 1", type="season", index=1, parentTitle="Test Show", leafCount=3)
 
 
 def poster(key, width=32, height=48):
@@ -204,11 +238,33 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"id": 1, "code": "T3ST", "authToken": TOKEN if pin_polls > 4 else None})
         if path == "/identity":
             return self.container(machineIdentifier=SERVER_ID)
-        if self.headers.get("X-Plex-Token") != TOKEN:
+        token = self.headers.get("X-Plex-Token")
+        if path.startswith("/users/"):
+            # (a picture of someone: anyone may have it, and no sign-in should come with the request)
+            if token:
+                print("  LEAK: a sign-in was sent for a picture on plex.tv", flush=True)
+            return self.reply(poster(next(p.id for p in PEOPLE if p.uuid in path), 64, 64), "image/png")
+        tv = path.startswith("/api/")
+        who = next((p for p in PEOPLE if token == (p.account_token if tv else p.server_token)), None)
+        if who is None:
             print("  refused: no token", flush=True)
-            return self.reply(b"", status=401)
+            return self.reply({"errors": [{"code": 1001, "message": "User could not be authenticated", "status": 401}]}, status=401)
+        if HOME and not path.startswith("/photo"):
+            print("  as", who.name, flush=True)
         if path == "/api/v2/user":
-            return self.reply({"username": "Tester", "title": "Tester"})
+            return self.reply({"id": who.id, "uuid": who.uuid, "username": "" if who.restricted else who.name, "title": who.name})
+        if path == "/api/v2/home/users":
+            return self.reply({"id": 1, "name": "Test Home", "users": [p.listed() for p in PEOPLE]})
+        if match := re.fullmatch(r"/api/v2/home/users/([\w-]+)/switch", path):
+            other = next((p for p in PEOPLE if match[1] in (p.uuid, str(p.id))), None)
+            if self.command != "POST" or other is None:
+                return self.reply({"errors": [{"code": 1002, "message": "Not found", "status": 404}]}, status=404)
+            if other.pin is not None and q.get("pin") != other.pin:
+                print("  wrong PIN", flush=True)
+                return self.reply({"errors": [{"code": 1041, "message": "Invalid PIN", "status": 403}]}, status=403)
+            return self.reply({"id": other.id, "uuid": other.uuid, "title": other.name, "authToken": other.account_token}, status=201)
+        if "/shared_servers" in path and who is not MAIN:
+            return self.reply(b"", status=403)
         if path == f"/api/servers/{SERVER_ID}/shared_servers":
             # Who the test server is shared with. Alex's token is the test account's own, so a second
             # copy of the app signed in as the tester counts as Alex.
@@ -217,14 +273,24 @@ class Handler(BaseHTTPRequestHandler):
                               b'<SharedServer id="12" username="Sam" email="sam@example.com" userID="8" accessToken="sams-token" name="Test Server"/>'
                               b'</MediaContainer>', kind="application/xml")
         if path == "/api/v2/resources":
-            return self.reply([{"name": "Test Server", "provides": "server", "clientIdentifier": SERVER_ID, "accessToken": TOKEN,
+            return self.reply([{"name": "Test Server", "provides": "server", "clientIdentifier": SERVER_ID, "accessToken": who.server_token, "owned": who is MAIN,
                                 "connections": [{"uri": f"http://{self.headers['Host']}", "local": True, "address": ""}]}])
 
-        everything = {i["ratingKey"]: i for i in [*catalogue(), SHOW, SEASON, *(episode(n) for n in (1, 2, 3)), PHONE, ALBUM, *PHOTOS]}
+        def seen(items):
+            return [i for i in items if who.may_see(i["ratingKey"])]
+
+        progress, watched, films = who.progress, who.watched, seen(catalogue(who))
+        everything = {i["ratingKey"]: i for i in seen([*films, SHOW, SEASON, *(episode(who, n) for n in (1, 2, 3)), PHONE, ALBUM, *PHOTOS])}
+        # Whatever they ask for by its number, they get only what they may see.
+        asked = re.match(r"/library/(?:metadata|parts)/(\d+)", path) or re.match(r"/(?:thumb|art)/(\d+)", q.get("url", ""))
+        if asked and not who.may_see(asked[1]):
+            print("  refused: not for", who.name, flush=True)
+            return self.reply(b"", status=404)
         if path == "/library/sections":
-            return self.container(Directory=[{"key": "1", "type": "movie", "title": "Films"},
-                                             {"key": "2", "type": "show", "title": "TV Shows"},
-                                             {"key": "3", "type": "photo", "title": "Camera Roll"}])
+            return self.container(Directory=[d for d in ({"key": "1", "type": "movie", "title": "Films"},
+                                                         {"key": "2", "type": "show", "title": "TV Shows"},
+                                                         {"key": "3", "type": "photo", "title": "Camera Roll"})
+                                             if who.libraries is None or d["key"] in who.libraries])
         if path == "/hubs/continueWatching":
             items = [everything[k] for k in progress if k in everything]
             return self.container(Hub=[{"title": "Continue Watching", "Metadata": items}])
@@ -232,14 +298,14 @@ class Handler(BaseHTTPRequestHandler):
             progress.pop(q["ratingKey"], None)
             return self.reply(b"")
         if path == "/hubs/promoted":
-            return self.container(Hub=[{"title": "Recently Added Films", "Metadata": catalogue()[:12]},
-                                       {"title": "Recently Added TV", "Metadata": [SHOW]},
-                                       {"title": "Recently Added Photos", "Metadata": [PHONE, ALBUM, *PHOTOS[:6]]}])
+            return self.container(Hub=[{"title": "Recently Added Films", "Metadata": films[:12]},
+                                       {"title": "Recently Added TV", "Metadata": seen([SHOW])},
+                                       {"title": "Recently Added Photos", "Metadata": seen([PHONE, ALBUM, *PHOTOS[:6]])}])
         if path == "/hubs/search":
             hits = [i for i in everything.values() if q["query"].lower() in i["title"].lower()]
             return self.container(Hub=[{"title": "Results", "Metadata": hits[:30]}])
         if match := re.fullmatch(r"/library/sections/(\d)/all", path):
-            items = {"1": catalogue(), "2": [SHOW], "3": {"12": [PHONE], "13": PHOTOS, "14": [ALBUM]}[q.get("type", "12")] if match[1] == "3" else None}[match[1]]
+            items = {"1": films, "2": seen([SHOW]), "3": {"12": [PHONE], "13": PHOTOS, "14": [ALBUM]}[q.get("type", "12")] if match[1] == "3" else None}[match[1]]
             start, size = int(q["X-Plex-Container-Start"]), int(q["X-Plex-Container-Size"])
             return self.container(totalSize=len(items), offset=start, Metadata=items[start:start + size])
         if match := re.fullmatch(r"/library/metadata/(\d+)", path):
@@ -249,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/library/metadata/750/children":
             return self.container(Metadata=[*PHOTOS[:7], PHONE])
         if path.startswith("/library/metadata/80"):
-            return self.container(Metadata=[episode(n) for n in (1, 2, 3)])
+            return self.container(Metadata=[episode(who, n) for n in (1, 2, 3)])
         if match := re.fullmatch(r"/library/parts/(\d+)", path):
             chosen = selected.setdefault(match[1], {"audio": 2, "sub": 0})
             chosen["audio"] = int(q.get("audioStreamID", chosen["audio"]))

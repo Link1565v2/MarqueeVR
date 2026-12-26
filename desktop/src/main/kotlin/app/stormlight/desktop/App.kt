@@ -331,9 +331,12 @@ class App(options: Options, quit: () -> Unit) {
               )
           // Signing out of Plex takes the previous person's StormAmp sign-ins and room with it.
           model.onSignOut {
-            stormAmp.disconnectAll()
+            stormAmp.personLeaves()
+            posters.forget()
             together.leave()
           }
+          // StormAmp goes on as whoever is picked.
+          model.onPersonChange { stormAmp.follow(model.linked) }
           listOf(
               UiPanel(1280, 800, 1.5f, dispatcher) { Browse() },
               UiPanel(1056, 653, 1.5f, dispatcher) { Controls() },

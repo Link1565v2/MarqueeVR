@@ -11,7 +11,7 @@ import org.joml.Vector3f
 
 /**
  * Drives the window from a text file, one step per line, so the app can be tested without a person
- * or a headset. Steps: wait, click, type, key, scroll, look, walk, place, seat, chair, curve, window, shot, status, quit.
+ * or a headset. Steps: wait, click, type, key, scroll, look, walk, place, seat, chair, curve, window, shot, status, menu, who, quit.
  */
 class Script(file: File, private val window: MainWindow) {
   private val steps = ArrayDeque(file.readLines().filter { it.isNotBlank() })
@@ -65,6 +65,8 @@ class Script(file: File, private val window: MainWindow) {
       "shot" -> window.screenshot(File(rest))
       "window" -> window.resizeWindow(numbers[0].toInt(), numbers[1].toInt())
       "status" -> println("status: ${window.status()}")
+      "menu" -> println("menu: ${window.menu()}")
+      "who" -> window.change { it.whoIsWatching() }
       "host" -> window.together { it.host() }
       "join" -> {
         // A code of @file reads it from a file another copy of the app saved.

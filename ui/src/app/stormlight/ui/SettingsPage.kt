@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SportsEsports
+import androidx.compose.material.icons.filled.SwitchAccount
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -82,6 +83,17 @@ internal fun SettingsPage(
       verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     Label("Settings", Modifier.padding(bottom = 8.dp), size = 30, weight = FontWeight.Bold)
+    val home by model.home.collectAsState()
+    // At the top, where it's seen: only a Plex Home with more than one person has it.
+    if (home.shared && !signedOut) {
+      SettingRow(
+          "Switch user",
+          home.watching?.let { "${it.name} is watching. Choose someone else in your Plex Home" } ?: "Choose who in your Plex Home is watching",
+          Icons.Default.SwitchAccount,
+      ) {
+        model.whoIsWatching()
+      }
+    }
     if (plain) {
       // Only where there is a monitor to fill (the PC): the same switch as F and the player bar's button.
       val on by model.plainFilm.collectAsState()
@@ -139,6 +151,18 @@ internal fun SettingsPage(
     if (updates != null) UpdateSettings(updates)
     if (signedOut) return@Column
     Label("Plex", Modifier.padding(start = 4.dp, top = 16.dp), size = 14, color = Palette.Muted)
+    if (home.shared) {
+      Column(
+          Modifier.widthIn(max = 620.dp).fillMaxWidth().clip(CardShape).background(Palette.Raised).padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Label("When StormLight opens", size = 18, weight = FontWeight.Medium)
+        AskChoice(home.askAtStart) { model.setAskAtStart(it) }
+        Label(
+            if (home.askAtStart) "It asks who's watching each time" else "It opens as ${home.watching?.name ?: "whoever watched last"}, without asking",
+            size = 14, color = Palette.Muted, lines = 2)
+      }
+    }
     SettingRow("Change server", "Now on ${state.serverName}", Icons.Default.Dns) { model.pickServer() }
     SettingRow("Sign out", "Unlink this device from your Plex account", Icons.AutoMirrored.Filled.Logout) {
       model.signOut()

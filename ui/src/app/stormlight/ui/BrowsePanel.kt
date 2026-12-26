@@ -124,11 +124,11 @@ fun BrowsePanel(
   // (Files is opened again where it was, after a film on a phone, which takes the whole menu's place.)
   var side by remember { mutableStateOf(if (files?.state?.value?.shown == true) SidePage.Files else null) }
   // Without a Plex server there are only the viewer's own files, the cinema and the settings.
-  val signedOut = state.route.let { it is Route.SignIn || it is Route.PickServer }
+  val signedOut = state.route.let { it is Route.SignIn || it is Route.Who || it is Route.PickServer }
   var routeBefore by remember { mutableStateOf(state.route) }
   LaunchedEffect(state.route) {
     // Signing in goes on by itself (a new code, the server found): it doesn't take anyone out of their files.
-    val signingIn = routeBefore.let { it is Route.SignIn || it is Route.PickServer }
+    val signingIn = routeBefore.let { it is Route.SignIn || it is Route.Who || it is Route.PickServer }
     if (state.route != routeBefore && !(signingIn && side != null)) side = null
     routeBefore = state.route
   }
@@ -172,6 +172,7 @@ fun BrowsePanel(
     val toFiles = files?.let { { side = SidePage.Files } }
     when {
       route is Route.SignIn && side == null -> SignIn(route, model, toFiles)
+      route is Route.Who && side == null -> WhoPage(route, model, toFiles)
       route is Route.PickServer && side == null -> PickServer(route, model, toFiles)
       else ->
           CompositionLocalProvider(LocalPointerKeyboard provides keyboard) {
@@ -269,6 +270,10 @@ private fun SignIn(route: Route.SignIn, model: AppModel, onFiles: (() -> Unit)?)
   Spacer(Modifier.height(if (compact) 20.dp else 32.dp))
   Label("Link your Plex account", size = if (compact) 26 else 34, weight = FontWeight.SemiBold)
   Spacer(Modifier.height(16.dp))
+  route.note?.let {
+    Label(it, Modifier.widthIn(max = 620.dp), color = Palette.Alert, lines = 3)
+    Spacer(Modifier.height(16.dp))
+  }
   val code = route.code
   val error = route.error
   when {
@@ -341,6 +346,7 @@ private fun PickServer(route: Route.PickServer, model: AppModel, onFiles: (() ->
     Spacer(Modifier.height(20.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
       Pill("Look again") { model.pickServer() }
+      if (model.home.collectAsState().value.shared) Pill("Switch user") { model.whoIsWatching() }
       Pill("Sign out") { model.signOut() }
     }
   }
@@ -398,7 +404,7 @@ private fun Sidebar(
     val route = state.route
     if (signedOut) {
       // (leaving the page that covers it shows the sign-in again)
-      SidebarRow("Sign in to Plex", Icons.Default.Home, !covered) { onLeave() }
+      SidebarRow(if (route is Route.Who) "Who's watching?" else "Sign in to Plex", Icons.Default.Home, !covered) { onLeave() }
     } else {
       SidebarRow("Home", Icons.Default.Home, route is Route.Home && !covered) { onLeave(); model.openHome() }
       SidebarRow("Search", Icons.Default.Search, route is Route.Search && !covered) { onLeave(); model.openSearch() }
@@ -432,7 +438,8 @@ private fun Sidebar(
       SidebarRow("StormAmp", Icons.Default.LibraryMusic, side == SidePage.StormAmp) {
         if (side != SidePage.StormAmp) onSide(SidePage.StormAmp)
         stormAmp.refresh()
-        if (stormAmp.state.value.connections.isEmpty() && stormAmp.state.value.step == StormAmpState.Step.Idle) stormAmp.find()
+        val link = stormAmp.state.value
+        if (link.connections.isEmpty() && link.following == null && link.step == StormAmpState.Step.Idle) stormAmp.find()
       }
     }
     if (places) {
@@ -480,7 +487,7 @@ private fun TopStrip(
   ) {
     val incognito by model.incognito.collectAsState()
     if (incognito) Pill("Incognito", icon = Icons.Default.VisibilityOff, selected = side == SidePage.History) { if (side != SidePage.History) onSide(SidePage.History) }
-    if (signedOut) Pill("Sign in to Plex", icon = Icons.Default.Home, selected = !covered) { onLeave() }
+    if (signedOut) Pill(if (route is Route.Who) "Who's watching?" else "Sign in to Plex", icon = Icons.Default.Home, selected = !covered) { onLeave() }
     else {
       Pill("Home", icon = Icons.Default.Home, selected = route is Route.Home && !covered) { onLeave(); model.openHome() }
       Pill("Search", icon = Icons.Default.Search, selected = route is Route.Search && !covered) {

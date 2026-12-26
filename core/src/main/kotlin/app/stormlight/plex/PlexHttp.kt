@@ -34,7 +34,8 @@ data class ClientIdentity(
       )
 }
 
-class PlexException(message: String, val status: Int = 0) : IOException(message)
+/** [code] is plex.tv's own number for what went wrong, when it gave one: finer than the http [status]. */
+class PlexException(message: String, val status: Int = 0, val code: Int = 0) : IOException(message)
 
 /**
  * Keeps the Plex token on the host it was meant for. A reply can send a request on to another address, and the
@@ -111,7 +112,11 @@ private suspend fun Call.await(): String = suspendCancellableCoroutine { continu
         override fun onResponse(call: Call, response: Response) {
           val result = runCatching {
             response.use {
-              if (!it.isSuccessful) throw PlexException(describe(it.code), it.code)
+              if (!it.isSuccessful) {
+                val said = runCatching { it.peekBody(MAX_ERROR).string() }.getOrDefault("")
+                val code = ERROR_CODE.find(said)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                throw PlexException(describe(it.code), it.code, code)
+              }
               val body = it.body ?: return@use ""
               // No list this app asks for comes near this size; past it, something else is answering.
               if (body.source().request(MAX_REPLY + 1)) throw PlexException("Plex sent more than this app can read.")
@@ -126,6 +131,8 @@ private suspend fun Call.await(): String = suspendCancellableCoroutine { continu
 }
 
 private const val MAX_REPLY = 32L * 1024 * 1024
+private const val MAX_ERROR = 4L * 1024
+private val ERROR_CODE = Regex("\"code\"\\s*:\\s*(\\d{1,6})")
 
 private fun describe(status: Int) =
     when (status) {

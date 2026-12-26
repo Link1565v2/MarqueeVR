@@ -21,17 +21,24 @@ import app.stormlight.plex.MediaItem
 import app.stormlight.plex.MediaStream
 import app.stormlight.plex.Part
 import app.stormlight.plex.PhotoKind
+import app.stormlight.plex.HomeUser
+import app.stormlight.plex.PLEX_TOKEN_HEADER
 import app.stormlight.plex.PlexAccount
 import app.stormlight.plex.PlexException
 import app.stormlight.plex.PlexHttp
 import app.stormlight.plex.PlexResource
 import app.stormlight.plex.PlexServer
+import app.stormlight.plex.PlexUser
 import app.stormlight.plex.TimelineState
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -39,6 +46,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 
 /** Small persistent settings storage, provided by each platform. */
 interface Store {
@@ -119,7 +128,24 @@ enum class VolumeBoost(val label: String, val decibels: Int) {
 }
 
 sealed interface Route {
-  data class SignIn(val code: String? = null, val error: String? = null) : Route
+  /** [note]: why they are asked to sign in again. */
+  data class SignIn(val code: String? = null, val error: String? = null, val note: String? = null) : Route
+
+  /**
+   * "Who's watching?": the people of the account's Plex Home, to choose from. [asking] is the one whose PIN is
+   * being entered, and [digits] how much of it there is; the PIN itself is kept out of here.
+   */
+  data class Who(
+      val people: List<HomeUser> = emptyList(),
+      val busy: Boolean = true,
+      val error: String? = null,
+      val asking: HomeUser? = null,
+      val digits: Int = 0,
+      /** Someone is watching already, and can stay who they are. */
+      val canLeave: Boolean = false,
+      /** "Always ask" is picked on the page, not "Always use this user". It counts once someone is let in. */
+      val ask: Boolean = false,
+  ) : Route
 
   data class PickServer(
       val servers: List<PlexResource> = emptyList(),
@@ -166,6 +192,31 @@ data class BrowseState(
     val loading: Boolean = false,
     val error: String? = null,
 )
+
+/** The account's Plex Home, as far as this device knows it. */
+data class HomeState(
+    val people: List<HomeUser> = emptyList(),
+    /** Who was chosen; null when nobody has been, or there is nobody to choose between. */
+    val watching: HomeUser? = null,
+    /** Whether "Who's watching?" comes up each time the app starts. */
+    val askAtStart: Boolean = false,
+) {
+  /** There is someone to switch to, or back to. */
+  val shared
+    get() = people.size > 1 || watching != null
+}
+
+/** Who is watching, as this device remembers it. Kept in [Store], which holds the main sign-in the same way. */
+@Serializable
+private data class Watching(
+    val user: HomeUser,
+    /** The account the device is linked to, which uses the main sign-in. */
+    val main: Boolean = false,
+    /** Anyone else's own token. */
+    val token: String? = null,
+) {
+  override fun toString() = "Watching(${user.key}, main=$main)"
+}
 
 data class PlayingState(
     val plan: PlaybackPlan? = null,
@@ -221,6 +272,57 @@ class AppModel(
     val player: Player,
     accountFactory: (PlexHttp) -> PlexAccount = { PlexAccount(it) },
 ) {
+  // ---- Who is watching ----
+
+  /** The person chosen in the Plex Home. Null: the account itself, with no Home to choose from (or none chosen yet). */
+  private var watching: Watching? =
+      store.get(KEY_WATCHING)?.let { runCatching { PlexHttp.json.decodeFromString<Watching>(it) }.getOrNull() }
+          // (anyone but the main user is nobody without a token of their own: never the main user instead)
+          ?.takeIf { it.main || !it.token.isNullOrEmpty() }
+
+  /** The device is linked to an account, but nobody has been chosen yet: nothing is asked of Plex for anyone. */
+  @Volatile
+  var choosing: Boolean =
+      store.get(KEY_TOKEN) != null && (store.get(KEY_ASK) != null || (watching == null && store.get(KEY_ALONE) == null))
+    private set
+
+  /**
+   * Whose settings [mine] are: empty for the first main user of this device (their settings are where they always
+   * were), otherwise a Plex id, or [NOBODY].
+   */
+  @Volatile
+  var person: String = if (choosing && store.get(KEY_ASK) != null) NOBODY else store.get(KEY_PERSON).orEmpty()
+    private set
+
+  /**
+   * [store], for what belongs to a person and not to the device: hidden libraries, incognito, their places in
+   * their own files, saved file servers and friends' houses. Someone else in the Home has their own.
+   */
+  val mine: Store =
+      object : Store {
+        private fun own(key: String) = person.let { if (it.isEmpty()) key else "$key@$it" }
+
+        override fun get(key: String) = store.get(own(key))
+
+        override fun set(key: String, value: String?) = store.set(own(key), value)
+      }
+
+  private val _home =
+      MutableStateFlow(HomeState(watching = watching?.user, askAtStart = store.get(KEY_ASK) != null))
+  val home: StateFlow<HomeState> = _home.asStateFlow()
+
+  /** Whose the main sign-in is; asked for when the page of people is. */
+  private var owner: PlexUser? = null
+
+  /** The PIN as far as it has been entered. Never stored, shown or put in a message. */
+  private var pin = ""
+  private var whoJob: Job? = null
+
+  /** Everything being done for the person watching, which ends when they do: no late reply reaches the next one. */
+  private var personal = personalScope()
+
+  private fun personalScope() = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+
   private val identity =
       ClientIdentity(
           clientId =
@@ -302,7 +404,7 @@ class AppModel(
    */
   val plainFilm: StateFlow<Boolean> = _plainFilm.asStateFlow()
 
-  private val _incognito = MutableStateFlow(store.get(KEY_INCOGNITO) == "true")
+  private val _incognito = MutableStateFlow(mine.get(KEY_INCOGNITO) == "true")
   /** While on, nothing of what is watched is kept here or told to Plex or StormAmp. Stays on until switched off. */
   val incognito: StateFlow<Boolean> = _incognito.asStateFlow()
 
@@ -333,6 +435,7 @@ class AppModel(
   private var reportJob: Job? = null
   private var saveJob: Job? = null
   private val signOutHooks = ArrayList<() -> Unit>()
+  private val personHooks = ArrayList<() -> Unit>()
   private val historyHooks = ArrayList<() -> Unit>()
 
   /** How many times a dropped connection has been answered by starting the film again where it was. */
@@ -341,58 +444,291 @@ class AppModel(
 
   fun start() {
     player.setBoost(boost.value)
-    val token = store.get(KEY_TOKEN)
-    if (token == null) signIn() else pickServer(autoConnect = true)
+    if (store.get(KEY_TOKEN) == null) signIn() else if (choosing) whoIsWatching() else pickServer(autoConnect = true)
   }
 
   // ---- Account ----
 
-  fun signIn() {
+  fun signIn(note: String? = null) {
     signInJob?.cancel()
     signInJob = scope.launch {
       while (true) {
-        setRoute(Route.SignIn())
+        setRoute(Route.SignIn(note = note))
         val pin =
             try {
               account.createPin()
             } catch (e: Exception) {
-              setRoute(Route.SignIn(error = e.userMessage()))
+              setRoute(Route.SignIn(error = e.userMessage(), note = note))
               return@launch
             }
-        setRoute(Route.SignIn(code = pin.code))
+        setRoute(Route.SignIn(code = pin.code, note = note))
         // Codes expire after a while. Fetch a new one so the screen never shows a dead code.
         val token = account.awaitToken(pin) ?: continue
         store.set(KEY_TOKEN, token)
-        pickServer(autoConnect = true)
+        choosing = true
+        whoIsWatching()
         return@launch
       }
     }
   }
 
   /**
-   * Has [hook] run whenever the viewer signs out, while the sign-in is still there to use: for whatever else
-   * was signed in with it or belongs to this person (StormAmp, a room).
+   * Has [hook] run whenever the viewer signs out or someone else in the Plex Home takes over, while the sign-in is
+   * still there to use: for whatever else was signed in with it or belongs to this person (StormAmp, a room,
+   * pictures).
    */
   fun onSignOut(hook: () -> Unit) {
     signOutHooks += hook
   }
 
-  fun signOut() {
+  /** Has [hook] run once someone else is watching, or nobody is: what is kept in [mine] is now that person's. */
+  fun onPersonChange(hook: () -> Unit) {
+    personHooks += hook
+  }
+
+  fun signOut() = signOut(null)
+
+  private fun signOut(note: String?) {
     // One that fails mustn't keep the rest, or the sign-out itself, from happening.
     signOutHooks.forEach { runCatching(it) }
     // Closed outright, not through a room: a room may choose to keep the film open, and it's ending here.
+    endPerson()
+    signInJob?.cancel()
+    whoJob?.cancel()
+    // In a Home, whoever signs out may be a child: the main user's saved servers and history aren't theirs to find.
+    if (_home.value.shared) store.set(KEY_PERSON, NOBODY)
+    listOf(KEY_TOKEN, KEY_SERVER, KEY_WATCHING, KEY_ALONE, KEY_ASK).forEach { store.set(it, null) }
+    watching = null
+    owner = null
+    choosing = false
+    _home.value = HomeState()
+    nowPerson(store.get(KEY_PERSON).orEmpty())
+    signIn(note)
+  }
+
+  /** Ends all that was going on for the person watching, and takes everything of theirs off the screen. */
+  private fun endPerson() {
     followClose()
-    listOf(signInJob, routeJob, gridJob, searchJob).forEach { it?.cancel() }
-    store.set(KEY_TOKEN, null)
-    store.set(KEY_SERVER, null)
+    personal.cancel()
+    personal = personalScope()
     server = null
+    pin = ""
     backStack.clear()
+    _plexClearing.value = PlexClearing.Idle
     _browse.value = BrowseState()
-    signIn()
+  }
+
+  /** [mine] is [name]'s from here. */
+  private fun nowPerson(name: String) {
+    person = name
+    _incognito.value = mine.get(KEY_INCOGNITO) == "true"
+    personHooks.forEach { runCatching(it) }
+  }
+
+  /** The token of whoever is watching. Null while nobody is: the main sign-in never stands in for someone. */
+  private fun token(): String? = if (choosing) null else watching?.token ?: store.get(KEY_TOKEN)
+
+  // ---- The Plex Home ----
+
+  /** The viewer wants to switch user, or somebody has to be chosen: shows who there is. */
+  fun whoIsWatching() = whoIsWatching(null)
+
+  private fun whoIsWatching(note: String?) {
+    val main = store.get(KEY_TOKEN) ?: return signIn()
+    whoJob?.cancel()
+    pin = ""
+    val known = _home.value.people
+    // Someone with no Home sees what they always did.
+    val quiet = choosing && known.isEmpty() && watching == null && note == null
+    setRoute(if (quiet) Route.PickServer() else Route.Who(known, busy = true, error = note, canLeave = !choosing, ask = _home.value.askAtStart))
+    whoJob = scope.launch {
+      try {
+        val (people, me) =
+            coroutineScope {
+              val people = async { account.homeUsers(main) }
+              val me = async { account.me(main) }
+              people.await() to me.await()
+            }
+        owner = me
+        _home.update { it.copy(people = people) }
+        // (a managed user left over from a Home that is gone doesn't become the main user by themselves)
+        if (people.size <= 1 && (watching == null || watching?.main == true)) alone(me)
+        else setRoute(Route.Who(people, busy = false, error = note, canLeave = !choosing, ask = _home.value.askAtStart))
+      } catch (e: PlexException) {
+        when {
+          e.status == 401 -> signOut(ENDED)
+          // Plex wouldn't say, for an account that never had a Home here: carry on as before there were any.
+          quiet && e.status != 429 -> alone(null)
+          else -> setRoute(Route.Who(known, busy = false, error = e.userMessage(), canLeave = !choosing, ask = _home.value.askAtStart))
+        }
+      } catch (e: IOException) {
+        setRoute(Route.Who(known, busy = false, error = e.userMessage(), canLeave = !choosing, ask = _home.value.askAtStart))
+      }
+    }
+  }
+
+  /** There is nobody to choose between. [me] is null when that isn't known for sure, so it's asked again next time. */
+  private fun alone(me: PlexUser?) {
+    if (me != null) store.set(KEY_ALONE, "true")
+    val id = me?.id ?: me?.uuid.orEmpty()
+    val name =
+        if (id.isEmpty()) person
+        else if (person == NOBODY) personOf(id, main = true)
+        // (never in a Home here: the settings are the device's, whichever account it is linked to)
+        else "".also { store.set(KEY_FIRST, id) }
+    store.set(KEY_WATCHING, null)
+    watching = null
+    choosing = false
+    _home.update { it.copy(watching = null) }
+    store.set(KEY_PERSON, name.ifEmpty { null })
+    // (a file of their own may be playing, which signing in doesn't stop)
+    nowPerson(name)
+    pickServer(autoConnect = true)
+  }
+
+  /** What [person] is for the user with [id]. The first main user here keeps the settings there were before any others. */
+  private fun personOf(id: String, main: Boolean): String {
+    val first = store.get(KEY_FIRST)
+    if (first == null && main && id.isNotEmpty()) store.set(KEY_FIRST, id)
+    return if (main && (first == null || first == id) || first != null && first == id) "" else id
+  }
+
+  /** One of the people on the page is picked: their PIN is asked for first, if they have one. */
+  fun chooseUser(user: HomeUser) {
+    val page = _browse.value.route as? Route.Who ?: return
+    if (page.busy) return
+    pin = ""
+    when {
+      !choosing && user.key == watching?.user?.key -> {
+        setAskAtStart(page.ask)
+        leaveWho()
+      }
+      user.hasPin -> setRoute(page.copy(asking = user, digits = 0, error = null))
+      else -> switchTo(user)
+    }
+  }
+
+  /**
+   * "Always ask" or "Always use this user", on the page. Kept only when someone is let in: were it kept at once,
+   * it would be a way past the PIN of whoever watched last, by starting the app again.
+   */
+  fun askOnPage(on: Boolean) {
+    val page = _browse.value.route as? Route.Who ?: return
+    if (!page.busy) setRoute(page.copy(ask = on))
+  }
+
+  /** More of the PIN. Its last digit sends it. */
+  fun typePin(text: String) {
+    val page = _browse.value.route as? Route.Who ?: return
+    val user = page.asking ?: return
+    if (page.busy) return
+    pin = (pin + text.filter { it in '0'..'9' }).take(PIN_LENGTH)
+    setRoute(page.copy(digits = pin.length, error = null))
+    if (pin.length == PIN_LENGTH) switchTo(user)
+  }
+
+  fun erasePin() {
+    val page = _browse.value.route as? Route.Who ?: return
+    if (page.busy || page.asking == null) return
+    pin = pin.dropLast(1)
+    setRoute(page.copy(digits = pin.length, error = null))
+  }
+
+  /** Back from the PIN to the people, and from there to where they were, if anyone was watching. */
+  fun leaveWho() {
+    val page = _browse.value.route as? Route.Who ?: return
+    pin = ""
+    whoJob?.cancel()
+    when {
+      page.asking != null -> setRoute(page.copy(asking = null, digits = 0, error = null, busy = false))
+      choosing -> Unit
+      server != null -> openHome()
+      else -> pickServer(autoConnect = true)
+    }
+  }
+
+  private fun switchTo(user: HomeUser) {
+    val main = store.get(KEY_TOKEN) ?: return signIn()
+    val page = _browse.value.route as? Route.Who ?: return
+    val given = pin.takeIf { page.asking != null }
+    setRoute(page.copy(busy = true, error = null))
+    whoJob?.cancel()
+    whoJob = scope.launch {
+      fun failed(message: String, asking: HomeUser? = page.asking) {
+        pin = ""
+        setRoute(page.copy(busy = false, digits = 0, asking = asking, error = message))
+      }
+      try {
+        // Asked for the main user too: it is Plex that checks their PIN.
+        val token = account.switchUser(main, user, given)
+        val own = owner?.let(user::isSame) == true
+        become(Watching(user, main = own, token = if (own) null else token), personOf(user.id ?: user.key, own))
+        setAskAtStart(page.ask)
+      } catch (e: PlexException) {
+        when {
+          e.code == PlexAccount.WRONG_PIN ->
+              failed(if (given == null) "${user.name} has a PIN. Enter it to carry on." else "That PIN isn't right. Try again.", user)
+          e.status == 401 -> signOut(ENDED)
+          e.status == 404 -> failed("${user.name} isn't in your Plex Home any more.", null)
+          else -> failed(e.userMessage())
+        }
+      } catch (e: IOException) {
+        failed(e.userMessage())
+      }
+    }
+  }
+
+  private fun become(next: Watching, name: String) {
+    // The same person as last time (asked at the start, say) keeps their StormAmp.
+    if (name != store.get(KEY_PERSON).orEmpty()) signOutHooks.forEach { runCatching(it) }
+    endPerson()
+    watching = next
+    choosing = false
+    store.set(KEY_WATCHING, PlexHttp.json.encodeToString(next))
+    store.set(KEY_PERSON, name.ifEmpty { null })
+    store.set(KEY_ALONE, null)
+    _home.update { it.copy(watching = next.user) }
+    nowPerson(name)
+    pickServer(autoConnect = true)
+  }
+
+  /** The person watching can't go on (they left the Home, or their sign-in ended): somebody has to be chosen. */
+  private fun nobody(note: String) {
+    endPerson()
+    choosing = true
+    nowPerson(NOBODY)
+    whoIsWatching(note)
+  }
+
+  /** Looks at the Home again once a server is open, for who is in it now and what they are called. */
+  private suspend fun refreshHome() {
+    val main = store.get(KEY_TOKEN) ?: return
+    val people =
+        try {
+          account.homeUsers(main)
+        } catch (_: IOException) {
+          return // It's asked again when the page is opened.
+        }
+    _home.update { it.copy(people = people) }
+    if (people.size > 1) store.set(KEY_ALONE, null)
+    val now = watching ?: return
+    val same = people.find { it.key == now.user.key }
+    if (same == null) {
+      if (!now.main && people.isNotEmpty()) nobody("${now.user.name} isn't in your Plex Home any more.")
+    } else if (same != now.user) {
+      watching = now.copy(user = same).also { store.set(KEY_WATCHING, PlexHttp.json.encodeToString(it)) }
+      _home.update { it.copy(watching = same) }
+    }
+  }
+
+  /** Whether "Who's watching?" comes up each time the app starts. */
+  fun setAskAtStart(on: Boolean) {
+    store.set(KEY_ASK, if (on) "true" else null)
+    _home.update { it.copy(askAtStart = on) }
   }
 
   fun pickServer(autoConnect: Boolean = false) {
-    val token = store.get(KEY_TOKEN) ?: return signIn()
+    val token = token() ?: return whoIsWatching()
     backStack.clear()
     setRoute(Route.PickServer())
     launchRoute {
@@ -404,12 +740,12 @@ class AppModel(
             Route.PickServer(
                 servers,
                 busy = false,
-                error = if (servers.isEmpty()) "This Plex account has no servers." else null,
+                error = if (servers.isEmpty()) noServers() else null,
             ),
         )
         if (autoConnect && choice != null) openServer(choice, token)
       } catch (e: PlexException) {
-        if (e.status == 401) signOut()
+        if (e.status == 401) watching?.takeIf { !it.main }?.let { nobody("${it.user.name}'s sign-in has ended. Choose who's watching again.") } ?: signOut(ENDED)
         else setRoute(Route.PickServer(busy = false, error = e.userMessage()))
       } catch (e: IOException) {
         setRoute(Route.PickServer(busy = false, error = e.userMessage()))
@@ -417,8 +753,12 @@ class AppModel(
     }
   }
 
+  private fun noServers() =
+      watching?.takeIf { !it.main }?.let { "${it.user.name} can't open any Plex server yet. Share a library with them in Plex first." }
+          ?: "This Plex account has no servers."
+
   fun connect(resource: PlexResource) {
-    val token = store.get(KEY_TOKEN) ?: return signIn()
+    val token = token() ?: return whoIsWatching()
     launchRoute { openServer(resource, token) }
   }
 
@@ -427,9 +767,12 @@ class AppModel(
     setRoute(picker.copy(busy = true, error = null))
     try {
       val connected = account.connect(resource, token)
+      // (asked for by a room, say, as someone else took over: this sign-in isn't theirs)
+      if (token != token()) return
       server = connected
       store.set(KEY_SERVER, resource.clientIdentifier)
       val sections = connected.sections()
+      if (server !== connected) return
       val hidden = hiddenLibraries(connected, sections)
       _browse.update {
         BrowseState(
@@ -439,9 +782,10 @@ class AppModel(
             allSections = sections,
         )
       }
+      personal.launch { refreshHome() }
       loadHome()
     } catch (e: IOException) {
-      setRoute(picker.copy(busy = false, error = e.userMessage()))
+      if (token == token()) setRoute(picker.copy(busy = false, error = e.userMessage()))
     }
   }
 
@@ -494,7 +838,7 @@ class AppModel(
     if (grid.loading || (grid.total > 0 && grid.items.size >= grid.total)) return
     _browse.update { it.copy(grid = grid.copy(loading = true), error = null) }
     gridJob?.cancel()
-    gridJob = scope.launch {
+    gridJob = personal.launch {
       try {
         val page = server.browse(section, grid.sort, grid.items.size, PAGE_SIZE, grid.kind)
         _browse.update {
@@ -519,7 +863,7 @@ class AppModel(
   fun search(query: String) {
     _browse.update { it.copy(query = query) }
     searchJob?.cancel()
-    searchJob = scope.launch {
+    searchJob = personal.launch {
       delay(350) // Wait for a pause in typing.
       if (query.isBlank()) _browse.update { it.copy(results = emptyList()) }
       else
@@ -588,6 +932,7 @@ class AppModel(
   }
 
   fun back() {
+    if (_browse.value.route is Route.Who) return leaveWho()
     when (val previous = backStack.removeLastOrNull() ?: return) {
       is Route.Detail -> showDetail(previous.item)
       is Route.Album -> showAlbum(previous.item)
@@ -600,7 +945,7 @@ class AppModel(
   }
 
   val canGoBack
-    get() = backStack.isNotEmpty()
+    get() = (_browse.value.route as? Route.Who)?.let { it.asking != null || it.canLeave } ?: backStack.isNotEmpty()
 
   fun setWatched(item: MediaItem, watched: Boolean) {
     launchRoute {
@@ -613,7 +958,7 @@ class AppModel(
 
   fun setIncognito(on: Boolean) {
     _incognito.value = on
-    store.set(KEY_INCOGNITO, if (on) "true" else null)
+    mine.set(KEY_INCOGNITO, if (on) "true" else null)
     if (on) unrecorded = _playing.value?.item?.ratingKey
   }
 
@@ -646,7 +991,7 @@ class AppModel(
     val server = server ?: return
     if (_plexClearing.value == PlexClearing.Busy) return
     _plexClearing.value = PlexClearing.Busy
-    scope.launch {
+    personal.launch {
       _plexClearing.value =
           try {
             PlexClearing.Done(server.clearContinueWatching())
@@ -775,7 +1120,7 @@ class AppModel(
     beginRecord(item)
     _playing.value =
         PlayingState(item = item, positionMs = startMs, format = keepFormat ?: VideoFormat())
-    playJob = scope.launch {
+    playJob = personal.launch {
       try {
         val full = server.item(item.ratingKey)
         val plan = planner.plan(server, full, startMs, options)
@@ -897,7 +1242,7 @@ class AppModel(
               plan.session,
           )
           if (plan.isHls) server.stopConversion(plan.session)
-          if (!continuing) refreshAfterPlayback(plan.item)
+          if (!continuing && server === this@AppModel.server) refreshAfterPlayback(plan.item)
         } catch (_: IOException) {
           // The server drops abandoned sessions by itself.
         }
@@ -951,7 +1296,7 @@ class AppModel(
     if (state.playing == playing) return
     player.setPlaying(playing)
     _playing.update { it?.copy(playing = playing) }
-    state.plan?.let { scope.launch { report(it) } }
+    state.plan?.let { personal.launch { report(it) } }
   }
 
   fun seekTo(positionMs: Long) {
@@ -986,7 +1331,7 @@ class AppModel(
   /** Starts the film or episode with [ratingKey] on this server, [startMs] in. */
   fun followOpen(ratingKey: String, startMs: Long, playing: Boolean) {
     val server = server ?: return
-    scope.launch {
+    personal.launch {
       try {
         val item = server.item(ratingKey)
         startPlayback(item, startMs, _options.value)
@@ -1012,7 +1357,7 @@ class AppModel(
   /** Connects to the server with id [machineId], if this account can use it. */
   suspend fun switchServer(machineId: String): Boolean {
     if (server?.machineId == machineId) return true
-    val token = store.get(KEY_TOKEN) ?: return false
+    val token = token() ?: return false
     return try {
       val resource = account.servers(token).find { it.clientIdentifier == machineId } ?: return false
       openServer(resource, token)
@@ -1027,9 +1372,9 @@ class AppModel(
    * or null when the server isn't shared with this account.
    */
   suspend fun serverToken(machineId: String): String? {
-    val token = store.get(KEY_TOKEN) ?: return null
+    val token = token() ?: return null
     return try {
-      account.servers(token).find { it.clientIdentifier == machineId }?.accessToken
+      account.servers(token).find { it.clientIdentifier == machineId }?.accessToken?.takeIf { token == token() }
     } catch (_: IOException) {
       null
     }
@@ -1041,10 +1386,10 @@ class AppModel(
    * everything the account can do, so it is never handed to anyone: see [app.stormlight.party.Wire.PROOF].
    */
   suspend fun serverAccess(machineId: String): Pair<String, Boolean>? {
-    val token = store.get(KEY_TOKEN) ?: return null
+    val token = token() ?: return null
     return try {
       val resource = account.servers(token).find { it.clientIdentifier == machineId } ?: return null
-      (resource.accessToken ?: token.takeIf { resource.owned })?.let { it to resource.owned }
+      (resource.accessToken ?: token.takeIf { resource.owned })?.takeIf { token == token() }?.let { it to resource.owned }
     } catch (_: IOException) {
       null
     }
@@ -1052,10 +1397,10 @@ class AppModel(
 
   /** Who the server open now is shared with, or null when plex.tv couldn't say. */
   suspend fun sharedUsers(): List<app.stormlight.plex.SharedUser>? {
-    val token = store.get(KEY_TOKEN) ?: return null
+    val token = token() ?: return null
     val machine = server?.machineId ?: return null
     return try {
-      account.sharedUsers(token, machine)
+      account.sharedUsers(token, machine).takeIf { token == token() }
     } catch (_: IOException) {
       null
     }
@@ -1064,14 +1409,31 @@ class AppModel(
   /** True when the server open now lets in someone with [token]. */
   suspend fun serverAccepts(token: String): Boolean = server?.accepts(token) ?: false
 
-  /** The Plex account's own token, handed to StormAmp only once the viewer says yes (stormamp.StormAmpLink). */
-  fun plexAccountToken(): String? = store.get(KEY_TOKEN)
+  /** The token of whoever is watching, handed to StormAmp only once they say yes (stormamp.StormAmpLink). */
+  fun plexAccountToken(): String? = token()
 
-  /** The Plex account's name, for others in a room to see. */
+  /** Whether this device is linked to a Plex account, even while nobody has been chosen to watch. */
+  val linked: Boolean
+    get() = store.get(KEY_TOKEN) != null
+
+  /**
+   * The token this device was linked with, whoever is watching. Only for what is about the house and not the
+   * person: knowing this account's other devices by their announcements ([app.stormlight.party.RoomAnnounce]).
+   */
+  internal fun deviceToken(): String? = store.get(KEY_TOKEN)
+
+  /** What a request for the picture at [url] carries: each sign-in goes only to the server it is for. */
+  fun pictureHeaders(url: String): Map<String, String> =
+      app.stormlight.stormamp.StormAmpApi.headersFor(url)
+          ?: server?.takeIf { it.holds(url) }?.let { mapOf(PLEX_TOKEN_HEADER to it.token) }
+          ?: emptyMap()
+
+  /** The name of whoever is watching, for others in a room to see. */
   suspend fun accountName(): String? {
-    val token = store.get(KEY_TOKEN) ?: return null
+    val token = token() ?: return null
+    watching?.takeIf { !it.main }?.let { return it.user.name }
     return try {
-      account.user(token)
+      account.user(token)?.takeIf { token == token() }
     } catch (_: IOException) {
       null
     }
@@ -1092,7 +1454,7 @@ class AppModel(
     val plan = state.plan ?: return
     if (state.isOutside) return changeOutside(plan, audioId, subtitleId)
     val server = server ?: return
-    scope.launch {
+    personal.launch {
       try {
         server.selectStreams(plan.part.id, audioId, subtitleId)
         restart()
@@ -1127,7 +1489,7 @@ class AppModel(
   }
 
   private fun libraryPicks(server: PlexServer): Map<String, Boolean> =
-      store.get(KEY_LIBRARIES + server.machineId)
+      mine.get(KEY_LIBRARIES + server.machineId)
           ?.split(',')
           ?.mapNotNull { pair -> pair.split('=').takeIf { it.size == 2 }?.let { it[0] to (it[1] == "1") } }
           ?.toMap() ?: emptyMap()
@@ -1140,12 +1502,12 @@ class AppModel(
     val hidden = all.filter { (picks[it.key] ?: (it.type != "photo")) == false }.map { it.key }.toSet()
     // At least one library stays, or there'd be nothing to browse.
     if (all.none { it.key !in hidden }) return
-    store.set(
+    mine.set(
         KEY_LIBRARIES + server.machineId,
         picks.entries.joinToString(",") { "${it.key}=${if (it.value) 1 else 0}" },
     )
     _browse.update { it.copy(sections = all.filter { s -> s.key !in hidden }) }
-    scope.launch { loadHome() }
+    personal.launch { loadHome() }
   }
 
   fun setAccent(hex: String?) {
@@ -1298,7 +1660,7 @@ class AppModel(
 
   private fun launchRoute(block: suspend () -> Unit) {
     routeJob?.cancel()
-    routeJob = scope.launch { block() }
+    routeJob = personal.launch { block() }
   }
 
   private suspend fun loading(block: suspend (PlexServer) -> Unit) {
@@ -1353,6 +1715,19 @@ class AppModel(
     private const val KEY_CLIENT = "client_id"
     private const val KEY_TOKEN = "token"
     private const val KEY_SERVER = "server"
+    /** Who was chosen in the Plex Home, with their token. */
+    private const val KEY_WATCHING = "home_user"
+    private const val KEY_ASK = "home_ask_at_start"
+    /** The account had nobody to choose between when last looked at. */
+    private const val KEY_ALONE = "home_alone"
+    /** Whose settings were last in use ([person]), and who the first main user was. */
+    private const val KEY_PERSON = "home_person"
+    private const val KEY_FIRST = "home_first"
+    /** [person] while nobody is chosen, and after someone of a Home signed out. */
+    const val NOBODY = "nobody"
+    /** How long Plex's PINs are. */
+    const val PIN_LENGTH = 4
+    private const val ENDED = "Your Plex sign-in has ended. Link this device again to carry on."
     private const val KEY_CINEMA = "cinema"
     private const val KEY_SCREENS = "screens"
     private const val KEY_QUALITY = "quality"

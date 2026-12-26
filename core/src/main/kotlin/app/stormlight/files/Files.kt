@@ -121,7 +121,7 @@ class Files(
   private val _state =
       MutableStateFlow(
           FilesState(
-              servers = FileServer.read(store.get(KEY_SERVERS)),
+              servers = FileServer.read(model.mine.get(KEY_SERVERS)),
               sort = FileSort.entries.find { it.name == store.get(KEY_SORT) } ?: FileSort.Name))
   val state: StateFlow<FilesState> = _state.asStateFlow()
 
@@ -140,10 +140,15 @@ class Files(
   private var listed: List<Entry> = emptyList()
 
   /** Oldest first, so that the ones not watched for longest are forgotten when there are too many. */
-  private val places: LinkedHashMap<String, FilePlace> =
-      store.get(KEY_PLACES)
+  private val places: LinkedHashMap<String, FilePlace> = savedPlaces()
+
+  private fun savedPlaces() =
+      model.mine.get(KEY_PLACES)
           ?.let { runCatching { Json.decodeFromString<LinkedHashMap<String, FilePlace>>(it) }.getOrNull() }
           ?: LinkedHashMap()
+
+  /** Whose servers and places these are ([AppModel.person]). */
+  private var person = model.person
 
   /** What plays: its source, folder and the videos of that folder in the order they were listed. */
   private class Playing(val server: String?, val folder: String, val video: Entry, val videos: List<Entry>, val beside: List<Entry>)
@@ -153,9 +158,30 @@ class Files(
   init {
     model.onClearHistory {
       places.clear()
-      store.set(KEY_PLACES, null)
+      model.mine.set(KEY_PLACES, null)
       sortAgain()
     }
+    model.onPersonChange { if (model.person != person) changePerson() }
+  }
+
+  /**
+   * Someone else is watching. The servers saved here (and their passwords) and how far each video was watched are
+   * the last person's, and may be more than this one is allowed: each has their own.
+   */
+  private fun changePerson() {
+    person = model.person
+    listOf(job, findJob, playJob).forEach { it?.cancel() }
+    playing = null
+    listed = emptyList()
+    back.clear()
+    places.clear()
+    places.putAll(savedPlaces())
+    val open = synchronized(sources) { sources.values.toList().also { sources.clear() } }
+    scope.launch(io) { open.forEach { runCatching { it.close() } } }
+    _state.update {
+      FilesState(shown = it.shown, servers = FileServer.read(model.mine.get(KEY_SERVERS)), sort = it.sort)
+    }
+    if (_state.value.shown) refresh()
   }
 
   // ---- Looking round ----
@@ -315,13 +341,13 @@ class Files(
     drop(server.id)
     // Its places go with it.
     places.keys.removeAll { it.startsWith("${server.id}/") }
-    store.set(KEY_PLACES, Json.encodeToString(places))
+    model.mine.set(KEY_PLACES, Json.encodeToString(places))
     save(_state.value.servers.filter { it.id != server.id })
     home()
   }
 
   private fun save(servers: List<FileServer>) {
-    store.set(KEY_SERVERS, FileServer.write(servers).takeIf { servers.isNotEmpty() })
+    model.mine.set(KEY_SERVERS, FileServer.write(servers).takeIf { servers.isNotEmpty() })
     _state.update { it.copy(servers = servers) }
   }
 
@@ -525,7 +551,7 @@ class Files(
     places.remove(key)
     places[key] = place
     while (places.size > MOST_PLACES) places.remove(places.keys.first())
-    store.set(KEY_PLACES, Json.encodeToString(places))
+    model.mine.set(KEY_PLACES, Json.encodeToString(places))
   }
 
   /** Why it stopped, when it was the way to the file and not the file. */

@@ -189,6 +189,10 @@ class PlexServer(
         .build()
   }
 
+  /** True when [address] is on this server, so the sign-in for it may go there. */
+  fun holds(address: String): Boolean =
+      address.toHttpUrlOrNull()?.let { it.scheme == baseUrl.scheme && it.host == baseUrl.host && it.port == baseUrl.port } ?: false
+
   /** True when this server lets in someone else's [token]. */
   suspend fun accepts(token: String): Boolean =
       try {

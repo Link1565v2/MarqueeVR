@@ -208,9 +208,11 @@ class ImmersiveActivity : AppSystemActivity() {
     }
     // Signing out of Plex leaves nothing of that person's behind: StormAmp sign-ins and the room.
     model.onSignOut {
-      stormAmp.disconnectAll()
+      stormAmp.personLeaves()
       together.leave()
     }
+    // StormAmp goes on as whoever is picked.
+    model.onPersonChange { stormAmp.follow(model.linked) }
     model.start()
     updates.start()
   }

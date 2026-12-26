@@ -183,6 +183,7 @@ fun createModel(
           player.model = it
           // (posters are kept on the device, and say what was looked at)
           it.onClearHistory { forgetPictures(context.applicationContext) }
+          it.onSignOut { forgetPictures(context.applicationContext) }
         }
 
 @OptIn(ExperimentalCoilApi::class)
@@ -199,10 +200,11 @@ fun QuestUi(model: AppModel, content: @Composable () -> Unit) {
             val request =
                 ImageRequest.Builder(LocalContext.current).data(url).crossfade(true).apply {
                   if (model.incognito.value) diskCachePolicy(CachePolicy.READ_ONLY)
-                  // StormAmp's pictures go with its sign-in, and never with Plex's.
-                  val outside = app.stormlight.stormamp.StormAmpApi.headersFor(url)
-                  if (outside != null) outside.forEach { (name, value) -> addHeader(name, value) }
-                  else model.server?.let { addHeader("X-Plex-Token", it.token) }
+                  // Each picture goes with the sign-in of the server it is on, and no other's.
+                  model.pictureHeaders(url).forEach { (name, value) -> addHeader(name, value) }
+                  // Kept apart for each person in the Plex Home: one asked for by the last of them may still arrive.
+                  val key = "${model.person} $url"
+                  memoryCacheKey(key).diskCacheKey(key)
                 }
             AsyncImage(request.build(), null, modifier, contentScale = ContentScale.Crop)
           },

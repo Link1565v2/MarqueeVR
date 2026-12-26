@@ -81,6 +81,9 @@ More help: [phones and tablets](docs/GUIDE.md#phones-and-tablets-early).
 2. On your phone or computer, go to [plex.tv/link](https://plex.tv/link), sign in to Plex and type the code.
 3. StormLight carries on by itself and shows your library. Pick something to watch.
 
+To watch as a managed user or anyone else in your Plex Home, pick them when StormLight asks **Who's watching?**, or later with
+**Settings › Switch user**. [More](docs/GUIDE.md#more-than-one-person).
+
 ## What you can do
 
 - **Choose your cinema:** a modern hall, a 1920s picture palace, a giant curved screen, a private lounge, a drive-in, a city rooftop, a living room with a 100-inch TV or a small music club where you stand by the stage. Sit in any seat.

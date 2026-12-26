@@ -647,8 +647,12 @@ class MainWindow(private val options: Options) {
   /** A server is being added in Files: the keyboard types in its form. */
   private fun inFiles() = !app.barMode && app.files.typing
 
+  /** A PIN is asked for: its digits can be typed. */
+  private fun inPin() = !app.barMode && (app.model.browse.value.route as? Route.Who)?.asking != null
+
   fun typed(text: String) {
-    if (inFiles()) app.onUi { app.files.type(text) }
+    if (inPin()) app.onUi { app.model.typePin(text) }
+    else if (inFiles()) app.onUi { app.files.type(text) }
     else if (inMusic()) app.onUi { app.music.type(text) }
     else if (searching()) app.onUi { type(app.model, text) }
     else if (joining()) app.onUi { app.together.type(text) }
@@ -658,7 +662,7 @@ class MainWindow(private val options: Options) {
       !app.barMode && app.model.browse.value.route is Route.Together &&
           app.together.state.value.mode == RoomMode.Off
 
-  private fun typing() = searching() || joining() || inMusic() || inFiles()
+  private fun typing() = searching() || joining() || inMusic() || inFiles() || inPin()
 
   fun key(key: Int) {
     if (key != GLFW_KEY_F1) hideHints()
@@ -695,7 +699,8 @@ class MainWindow(private val options: Options) {
       GLFW_KEY_M -> if (!typing() && app.together.active) app.onUi { app.together.setMic(!app.together.state.value.mic) }
       GLFW_KEY_ESCAPE -> app.escape()
       GLFW_KEY_BACKSPACE ->
-          if (inFiles()) app.onUi { app.files.erase() }
+          if (inPin()) app.onUi { app.model.erasePin() }
+          else if (inFiles()) app.onUi { app.files.erase() }
           else if (inMusic()) app.onUi { app.music.erase() }
           else if (searching()) app.onUi { erase(app.model) } else if (joining()) app.onUi { app.together.erase() }
       GLFW_KEY_SPACE -> if (!typing()) app.togglePlaying()
@@ -736,6 +741,15 @@ class MainWindow(private val options: Options) {
   fun roomCode(): String = app.together.state.value.code
 
   fun room(): String = app.together.state.value.let { "${it.mode} code=${it.code} people=${it.people.map { p -> p.name }} notice=${it.notice} drift=${app.together.drift} film=${app.model.playing.value?.item?.title} chair=${app.model.cinema.value.chair} forwarding=${it.forwarding} passingTo=${it.passingTo} problem=${it.forwardProblem} invitable=${it.invitable} invited=${it.invited} open=${it.openRooms.map { r -> "${r.host}@${r.address}:${r.title}:${r.people}:${r.invited}" }} invite=${it.invite?.host}" }
+
+  /** What the menu shows, and for whom. */
+  fun menu(): String =
+      app.model.browse.value.let {
+        "${it.route} person=${app.model.person} watching=${app.model.home.value.watching?.name} server=${it.serverName} " +
+            "sections=${it.sections.map { s -> s.title }} hubs=${it.hubs.map { h -> h.title to h.metadata.size }} " +
+            "query=${it.query} results=${it.results.size} error=${it.error} playing=${app.model.playing.value?.item?.title} " +
+            "stormAmp=${app.stormAmp.state.value.connections.size} fileServers=${app.files.state.value.servers.size}"
+      }
 
   fun status(): String {
     val playing = app.model.playing.value

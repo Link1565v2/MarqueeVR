@@ -38,11 +38,27 @@ class PlexAccount(
     return null
   }
 
+  /** Whose [token] is. */
+  suspend fun me(token: String): PlexUser = PlexHttp.decode(http.get(api.path("user"), token))
+
   /** The account's name, as Plex shows it. */
-  suspend fun user(token: String): String? =
-      PlexHttp.decode<PlexUser>(http.get(api.path("user"), token)).let {
-        it.username.ifBlank { it.title }.ifBlank { null }
-      }
+  suspend fun user(token: String): String? = me(token).let { it.username.ifBlank { it.title }.ifBlank { null } }
+
+  /** Everyone in the account's Plex Home. */
+  suspend fun homeUsers(token: String): List<HomeUser> =
+      PlexHttp.decode<PlexHome>(http.get(api.path("home/users"), token)).users.filter { it.key.isNotEmpty() }
+
+  /**
+   * Switches to [user] of the account's Plex Home, and returns their own token. This is the only way to become a
+   * managed user, who has no sign-in to link with. A PIN that is wrong, or missing, fails with [WRONG_PIN].
+   */
+  suspend fun switchUser(token: String, user: HomeUser, pin: String?): String {
+    val url = api.path("home/users").newBuilder().addPathSegment(user.key).addPathSegment("switch")
+    if (pin != null) url.addQueryParameter("pin", pin)
+    return PlexHttp.decode<SwitchedUser>(http.send(url.build(), token, "POST")).authToken.ifEmpty {
+      throw PlexException("Plex sent a reply this app doesn't understand.")
+    }
+  }
 
   /**
    * The people the server with [machineId] is shared with, for its owner: their names, and each
@@ -104,6 +120,9 @@ class PlexAccount(
   }
 
   companion object {
+    /** plex.tv's own number for a PIN it didn't accept ([PlexException.code]). */
+    const val WRONG_PIN = 1041
+
     /** Lowest is best. Any https address comes before any plain http one. */
     internal fun rank(c: PlexConnection) =
         (if (c.relay) 4 else if (c.local) 0 else 2) + (if (c.uri.startsWith("https://")) 0 else 8)

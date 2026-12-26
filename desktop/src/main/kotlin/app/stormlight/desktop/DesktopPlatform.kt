@@ -125,17 +125,22 @@ class Posters(private val model: () -> AppModel) {
 
   fun cached(url: String): ImageBitmap? = synchronized(recent) { recent[url] }
 
-  fun forget() = synchronized(recent) { recent.clear() }
+  /** Counts the times all were forgotten: one asked for before then isn't kept when it comes. */
+  private var turn = 0
 
-  suspend fun load(url: String): ImageBitmap? =
-      limit.withPermit {
+  fun forget() = synchronized(recent) {
+    turn++
+    recent.clear()
+  }
+
+  suspend fun load(url: String): ImageBitmap? {
+    val asked = synchronized(recent) { turn }
+    return limit.withPermit {
         withContext(Dispatchers.IO) {
           val model = model()
           val request = Request.Builder().url(url)
-          // StormAmp's pictures go with its sign-in, and never with Plex's.
-          val outside = app.stormlight.stormamp.StormAmpApi.headersFor(url)
-          if (outside != null) outside.forEach { (name, value) -> request.header(name, value) }
-          else model.server?.let { request.header("X-Plex-Token", it.token) }
+          // Each picture goes with the sign-in of the server it is on, and no other's.
+          model.pictureHeaders(url).forEach { (name, value) -> request.header(name, value) }
           try {
             model.http.client.newCall(request.build()).execute().use { response ->
               val bytes = response.body?.bytes()
@@ -148,7 +153,8 @@ class Posters(private val model: () -> AppModel) {
             null // Not a picture.
           }
         }
-      }?.also { synchronized(recent) { recent[url] = it } }
+      }?.also { synchronized(recent) { if (turn == asked) recent[url] = it } }
+  }
 }
 
 @Composable

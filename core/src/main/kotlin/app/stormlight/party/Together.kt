@@ -157,7 +157,7 @@ class Together(
   private val _state =
       MutableStateFlow(
           RoomState(
-              address = store.get(KEY_ADDRESS) ?: "", code6 = store.get(KEY_CODE) ?: "",
+              address = model.mine.get(KEY_ADDRESS) ?: "", code6 = model.mine.get(KEY_CODE) ?: "",
               adapter = store.get(KEY_ADAPTER) ?: "",
           ))
   val state: StateFlow<RoomState> = _state.asStateFlow()
@@ -216,6 +216,20 @@ class Together(
         if (off) startLooking() else stopLooking()
       }
     }
+    model.onPersonChange { changePerson() }
+  }
+
+  /** Someone else is watching: out of the last one's room, and no longer known to their friends by their name. */
+  private fun changePerson() {
+    if (_state.value.mode != RoomMode.Off) leave()
+    stopLooking()
+    dismissed.clear()
+    shares = emptyList()
+    name = "Guest"
+    _state.update {
+      it.copy(address = model.mine.get(KEY_ADDRESS) ?: "", code6 = model.mine.get(KEY_CODE) ?: "", notice = null)
+    }
+    startLooking()
   }
 
   val active
@@ -273,7 +287,7 @@ class Together(
       }
       relay = started
       announcer = runCatching {
-        model.plexAccountToken()?.let { Announcer(started.port, machine, adapter?.address, RoomAnnounce.key(it)) }
+        model.deviceToken()?.let { Announcer(started.port, machine, adapter?.address, RoomAnnounce.key(it)) }
       }.getOrNull()
       shareJob = scope.launch {
         while (true) {
@@ -304,8 +318,8 @@ class Together(
       _state.update { it.copy(notice = "That address doesn't look right.") }
       return
     }
-    store.set(KEY_ADDRESS, address.trim())
-    store.set(KEY_CODE, code.trim().uppercase())
+    model.mine.set(KEY_ADDRESS, address.trim())
+    model.mine.set(KEY_CODE, code.trim().uppercase())
     _state.update {
       it.copy(
           mode = RoomMode.Connecting, notice = null, code = code.trim().uppercase(),
@@ -316,7 +330,10 @@ class Together(
   }
 
   private suspend fun connect(url: String, code: String, key: String) {
-    name = model.accountName()?.take(24) ?: name
+    val called = model.accountName()
+    // Left again, or someone else took over, while Plex was asked.
+    if (_state.value.mode != RoomMode.Connecting) return
+    name = called?.take(24) ?: name
     val hello =
         Wire.write(Wire.HELLO) {
           writeInt(Wire.VERSION)
@@ -408,7 +425,7 @@ class Together(
    * (after a tab; none for a house remembered before that was kept).
    */
   private fun housesKept(): List<Pair<String, String?>> =
-      store.get(KEY_HOUSES).orEmpty().split('\n').map { it.trim() }.filter { it.isNotEmpty() }.map {
+      model.mine.get(KEY_HOUSES).orEmpty().split('\n').map { it.trim() }.filter { it.isNotEmpty() }.map {
         it.substringBefore('\t') to it.substringAfter('\t', "").ifEmpty { null }
       }
 
@@ -422,7 +439,7 @@ class Together(
     if (address.isBlank()) return
     val kept = housesKept().filter { !it.first.equals(address.trim(), ignoreCase = true) }
     val list = (listOf(address.trim() to machine) + kept).take(MAX_HOUSES)
-    store.set(KEY_HOUSES, list.joinToString("\n") { (house, server) -> if (server == null) house else "$house\t$server" })
+    model.mine.set(KEY_HOUSES, list.joinToString("\n") { (house, server) -> if (server == null) house else "$house\t$server" })
   }
 
   /**
@@ -447,6 +464,7 @@ class Together(
       if (available() >= Wire.NONCE) ByteArray(Wire.NONCE).also { readFully(it) } else null
 
   private fun startLooking() {
+    if (model.choosing) return // Nobody to look for yet.
     for (house in houses()) {
       if (lookers[house]?.isActive == true) continue
       lookers[house] = scope.launch { lookAt(house) }
@@ -568,7 +586,7 @@ class Together(
               try {
                 RoomForwarder(
                     Relay.DEFAULT_PORT, { model.serverId ?: store.get(KEY_SERVER) }, adapter?.address,
-                    key = { model.plexAccountToken()?.let(RoomAnnounce::key) },
+                    key = { model.deviceToken()?.let(RoomAnnounce::key) },
                 )
               } catch (e: IOException) {
                 null

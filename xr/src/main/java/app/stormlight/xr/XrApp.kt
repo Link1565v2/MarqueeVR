@@ -124,9 +124,11 @@ class XrApp(activity: ComponentActivity, copy: () -> ExternalCopy) {
   init {
     // Signing out of Plex leaves nothing of that person's behind: StormAmp sign-ins, the room.
     model.onSignOut {
-      stormAmp.disconnectAll()
+      stormAmp.personLeaves()
       together.leave()
     }
+    // StormAmp goes on as whoever is picked.
+    model.onPersonChange { stormAmp.follow(model.linked) }
   }
 
   private val panels: List<PanelDisplay>

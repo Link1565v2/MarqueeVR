@@ -52,6 +52,12 @@ internal fun StormAmpPage(link: StormAmpLink, music: Music? = null, onDone: () -
         onDone()
       }
     }
+    state.following?.let { name ->
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        CircularProgressIndicator()
+        Label(if (name.isEmpty()) "Signing in to StormAmp…" else "Signing in to StormAmp as $name…", color = Palette.Muted)
+      }
+    }
     when (state.step) {
       Step.Idle ->
           Pill(if (state.connections.isEmpty()) "Find StormAmp" else "Find Another StormAmp", selected = state.connections.isEmpty()) {

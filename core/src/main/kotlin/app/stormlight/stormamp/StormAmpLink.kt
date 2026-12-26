@@ -15,10 +15,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -59,6 +61,8 @@ data class StormAmpState(
     /** An address typed by the viewer. */
     val typed: String = "",
     val error: String? = null,
+    /** Who StormLight is signing in to StormAmp as, now that they watch ([StormAmpLink.follow]). */
+    val following: String? = null,
 ) {
   data class Connected(
       val address: String,
@@ -122,6 +126,9 @@ class StormAmpLink(
   private val _state = MutableStateFlow(StormAmpState(connections = listed()))
   val state: StateFlow<StormAmpState> = _state.asStateFlow()
   private var job: Job? = null
+  private var followJob: Job? = null
+  /** Sign-outs on their way: whoever is next waits for them ([follow]). */
+  private val leaving = ArrayList<Job>()
 
   /**
    * The StormAmp to play from: the one for the Plex server open now; with none, the only one there is (if its
@@ -234,6 +241,7 @@ class StormAmpLink(
             links.removeAll { it.address == address }
             links += link
             save()
+            approve(approved() + address)
             _state.update {
               it.copy(
                   step = StormAmpState.Step.Idle,
@@ -257,12 +265,18 @@ class StormAmpLink(
   /** Signs this device out of one StormAmp and forgets it; it asks again before it next signs in there. */
   fun disconnect(address: String) {
     val link = links.firstOrNull { it.address == address } ?: return
+    approve(approved() - address)
     forget(address)
-    scope.launch(Dispatchers.IO) {
+    logOut(link)
+  }
+
+  private fun logOut(link: StormAmpConnection) {
+    leaving.removeAll { it.isCompleted }
+    leaving += scope.launch(Dispatchers.IO) {
       try {
         val request =
             Request.Builder()
-                .url("$address/api/logout")
+                .url("${link.address}/api/logout")
                 .header("X-PPE", "1")
                 .header("Cookie", link.cookie.substringBefore(';'))
                 .post(ByteArray(0).toRequestBody())
@@ -280,6 +294,7 @@ class StormAmpLink(
    */
   fun disconnectAll() {
     job?.cancel()
+    followJob?.cancel()
     links.map { it.address }.forEach { disconnect(it) }
     store.set(KEY_FOUND, null)
     _state.update {
@@ -292,9 +307,79 @@ class StormAmpLink(
           account = null,
           typed = "",
           error = null,
+          following = null,
       )
     }
   }
+
+  // ---- Whoever is watching (AppModel's Plex Home) ----
+
+  /**
+   * The person watching is going: signed out everywhere, so the next one never opens their music. The StormAmps
+   * said yes to on this device are kept, for [follow].
+   */
+  fun personLeaves() {
+    val keep = approved() + links.map { it.address }
+    disconnectAll()
+    approve(keep)
+  }
+
+  /**
+   * Someone else is watching: signs in as them, with their own Plex sign-in, to each StormAmp already said yes to
+   * here, so StormAmp opens as the same person as StormLight. When one says no, the page says why and offers to
+   * try again. Not [linked] to Plex any more: those are forgotten, and it asks again next time.
+   */
+  fun follow(linked: Boolean) {
+    followJob?.cancel()
+    _state.update { it.copy(following = null) }
+    if (!linked) return approve(emptySet())
+    val token = plexToken() ?: return // Nobody is chosen yet.
+    val waiting = approved().filter { address -> sendable(address) && links.none { it.address == address } }
+    if (waiting.isEmpty()) return
+    _state.update { it.copy(following = "") }
+    val before = leaving.toList()
+    followJob =
+        scope.launch {
+          // The last person's sign-out first: with both signed in, StormAmp would ask who's listening. Not for
+          // ever, though, for a StormAmp that doesn't answer.
+          withTimeoutOrNull(5000) { before.joinAll() }
+          val name = accountName()
+          _state.update { it.copy(following = name.orEmpty()) }
+          var refused: Pair<String, String>? = null
+          for (address in waiting) {
+            try {
+              val link = withContext(Dispatchers.IO) { signIn(address, token) }
+              if (links.any { it.address == address }) logOut(link) // Connected by hand meanwhile.
+              else {
+                links += link
+                save()
+                _state.update { it.copy(connections = listed()) }
+              }
+            } catch (e: IOException) {
+              if (refused == null) refused = address to (e.message ?: "StormAmp couldn't be reached.")
+            } catch (_: IllegalArgumentException) {
+              if (refused == null) refused = address to "StormAmp couldn't be reached."
+            }
+          }
+          _state.update {
+            val said = refused
+            if (said == null || it.step != StormAmpState.Step.Idle) it.copy(following = null)
+            else
+                it.copy(
+                    following = null,
+                    step = StormAmpState.Step.Asking,
+                    address = said.first,
+                    via = null,
+                    account = name,
+                    error = said.second)
+          }
+        }
+  }
+
+  /** The StormAmps the viewer has said yes to on this device, whoever was watching. */
+  private fun approved(): Set<String> = store.get(KEY_APPROVED).orEmpty().split(' ').filter { it.isNotBlank() }.toSet()
+
+  private fun approve(addresses: Set<String>) = store.set(KEY_APPROVED, addresses.joinToString(" ").ifEmpty { null })
 
   /**
    * StormAmp refused the sign-in at [address]. If it says so again when asked (its owner signed this device out,
@@ -470,6 +555,7 @@ class StormAmpLink(
     private const val SIGN_IN = "/api/stormlight/signin"
     private const val KEY_FOUND = "stormamp_found"
     private const val KEY_LINKS = "stormamp_links"
+    private const val KEY_APPROVED = "stormamp_approved"
     private const val KEY_DEVICE = "stormamp_device_id"
     private const val OLD_ADDRESS = "stormamp_address"
     private const val OLD_COOKIE = "stormamp_cookie"

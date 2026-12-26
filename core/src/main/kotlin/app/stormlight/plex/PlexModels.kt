@@ -41,7 +41,44 @@ data class PlexPin(
 )
 
 @Serializable
-data class PlexUser(val username: String = "", val title: String = "")
+data class PlexUser(
+    val username: String = "",
+    val title: String = "",
+    @Serializable(FlexibleString::class) val id: String? = null,
+    @Serializable(FlexibleString::class) val uuid: String? = null,
+)
+
+/** plex.tv's list of everyone in the account's Plex Home. */
+@Serializable data class PlexHome(val users: List<HomeUser> = emptyList())
+
+/** Someone in a Plex Home: the account itself, someone else's account, or a managed user, who has no sign-in of their own. */
+@Serializable
+data class HomeUser(
+    @Serializable(FlexibleString::class) val id: String? = null,
+    val uuid: String = "",
+    val title: String = "",
+    val friendlyName: String = "",
+    /** The address of their picture. */
+    val thumb: String = "",
+    /** The Home's owner. */
+    @Serializable(FlexibleBoolean::class) val admin: Boolean = false,
+    /** A managed user, whose libraries and age ratings the Home's owner chooses. */
+    @Serializable(FlexibleBoolean::class) val restricted: Boolean = false,
+    /** Switching to them takes their PIN. */
+    @SerialName("protected") @Serializable(FlexibleBoolean::class) val hasPin: Boolean = false,
+) {
+  val name
+    get() = friendlyName.ifBlank { title }.ifBlank { "Someone" }
+
+  /** What plex.tv knows them by when switching. */
+  val key
+    get() = uuid.ifBlank { id.orEmpty() }
+
+  fun isSame(user: PlexUser) = if (uuid.isNotBlank() && !user.uuid.isNullOrBlank()) uuid == user.uuid else !id.isNullOrBlank() && id == user.id
+}
+
+/** plex.tv's answer to a switch: only their token is read, whatever else comes with it. */
+@Serializable internal data class SwitchedUser(val authToken: String = "")
 
 @Serializable
 data class PlexResource(
