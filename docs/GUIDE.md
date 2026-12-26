@@ -82,6 +82,9 @@ rate, but hasn't been tried on another headset. On a Quest, use the Meta version
 offers them through OpenXR: pinch to select, pinch with the middle finger to show or hide the player bar (or go back in the menu), and pinch with both hands to
 resize a floating screen. If a film's picture doesn't show, switch **Sharper picture** off under **Picture** on the player bar.
 
+Your own controllers show in your hands when the headset gives apps their models, as the Quest does. Otherwise simple
+ones do. The PC version does the same with SteamVR, which knows the Index, Vive, Steam Frame and Quest controllers.
+
 ### Phones and tablets (early)
 
 `StormLight-Phone-0.2.0.apk` is for someone with no headset and no PC: an Android phone or tablet (Android 10 or newer).
